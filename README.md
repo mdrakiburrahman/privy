@@ -50,8 +50,9 @@ examples in one deterministic plain-text document.
 `privy hub serve` runs a local control plane for every listener whose Relay keys you hydrate. It
 reports which machines are online and runs code or copies files on any of them, with live output,
 through a REST API and an MCP endpoint. It has no authentication: point an AI assistant at
-`http://127.0.0.1:7748/` and it can start running commands. See [Hub](docs/HUB.md) and
-[Scheduled tasks](docs/SCHEDULED_TASKS.md).
+`http://127.0.0.1:7748/` and it can start running commands. Its Screen Control page shows a Windows
+listener's displays live and lets you use its mouse, keyboard, and clipboard. See [Hub](docs/HUB.md)
+and [Scheduled tasks](docs/SCHEDULED_TASKS.md).
 
 ## Documentation
 

@@ -38,6 +38,9 @@ from privy.hub.registry import ONLINE, UNKNOWN, ProbeResult
 from privy.hub.relay_sas import SAS_CSS, SAS_HTML, SAS_JS
 from privy.hub.remote_exec import EXEC_CSS, EXEC_JS, TERMINAL_ICON, workspace
 from privy.hub.responses import HTML_TYPE, TEXT_TYPE, HttpResponse, error_response
+from privy.hub.screen_control import SCREEN_BASE_CSS, SCREEN_CSS, SCREEN_ICON, SCREEN_JS
+from privy.hub.screen_control import workspace as screen_workspace
+from privy.hub.screens import screen_capability
 from privy.hub.terminals import terminal_languages
 
 log = logging.getLogger(__name__)
@@ -64,6 +67,7 @@ PAGES = {
     "sas": ("/ui/relay-sas", "Relay SAS"),
     "leases": ("/ui/leases", "Leases"),
     "exec": ("/ui/exec", "Remote Exec"),
+    "screen": ("/ui/screen", "Screen Control"),
     "logs": ("/ui/logs", "Logs"),
     "jobs": ("/ui/jobs", "Jobs"),
 }
@@ -156,6 +160,8 @@ def plural(count: int, word: str) -> str:
 def nav_icon(name: str) -> str:
     if name == "exec":
         return TERMINAL_ICON
+    if name == "screen":
+        return SCREEN_ICON
     shapes = {
         "overview": '<rect x="3" y="3" width="7" height="7" rx="2"/>'
         '<rect x="14" y="3" width="7" height="7" rx="2"/>'
@@ -312,6 +318,7 @@ def build_report(
     for row in report["targets"]:
         probe = probes.get(row["id"])
         row["terminal_shells"] = terminal_languages(probe.info if probe else None)
+        row["screen"] = screen_capability(probe.info if probe else None) is not None
         row.update(service.listener_facts(row["id"], row["hybrid_connection"], probe))
     return report
 
@@ -403,7 +410,7 @@ def shell(
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>{esc(title)} · privy hub</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<style nonce="{nonce}">{CSS}{EXEC_CSS}{SAS_CSS if page == "sas" else ""}</style></head>
+<style nonce="{nonce}">{CSS}{EXEC_CSS}{SCREEN_BASE_CSS}{SAS_CSS if page == "sas" else ""}{SCREEN_CSS if page == "screen" else ""}</style></head>
 <body>
 <aside class="sidebar"><div class="brand"><b>privy hub</b><small>CONTROL PLANE</small></div>
 <div class="nav-label">VIEWS</div><nav id="nav">{nav}</nav>
@@ -416,7 +423,7 @@ def shell(
 <main class="main" id="main">
 {main}
 </main></div>
-<script nonce="{nonce}">{JS}{EXEC_JS if page == "exec" else ""}{SAS_JS if page == "sas" else ""}</script>
+<script nonce="{nonce}">{JS}{EXEC_JS if page == "exec" else ""}{SAS_JS if page == "sas" else ""}{SCREEN_JS if page == "screen" else ""}</script>
 </body></html>
 """
 
@@ -1189,6 +1196,11 @@ def hycos_page(report: dict[str, Any], now: float) -> str:
             f'aria-label="Remote execute on {esc(row["label"])}">{TERMINAL_ICON}Remote</a>'
             if up and row.get("terminal_shells")
             else ""
+        ) + (
+            f' <a class="remote-link" href="{esc(link("/ui/screen", target=row["id"]))}" '
+            f'aria-label="Screen Control for {esc(row["label"])}">{SCREEN_ICON}Screen</a>'
+            if up and row.get("screen")
+            else ""
         )
         terms = (
             row["label"],
@@ -1603,6 +1615,9 @@ def render(service: Any, page: str, query: Mapping[str, list[str]], base_url: st
         title, main = "Relay SAS", SAS_HTML
     elif page == "exec":
         title, main = "Remote Exec", workspace(service, report, _last(query, "target"))
+        params = {"target": _last(query, "target") or None}
+    elif page == "screen":
+        title, main = "Screen Control", screen_workspace(service, report, _last(query, "target"))
         params = {"target": _last(query, "target") or None}
     elif page == "logs":
         target, main = logs_page(service, report, query, now)

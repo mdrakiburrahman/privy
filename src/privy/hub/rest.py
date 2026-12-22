@@ -30,6 +30,7 @@ from privy.hub.metrics import (
     public_report,
 )
 from privy.hub.responses import TEXT_TYPE, HttpResponse, error_response
+from privy.hub.screens import CONTROL_ACTIONS, ScreenBridge
 from privy.hub.service import (
     FORCE_RELEASE_OPERATION,
     INSTRUCTIONS,
@@ -271,6 +272,7 @@ class RestApi:
     def __init__(self, service: HubService) -> None:
         self.service = service
         self.terminals = TerminalBridge(service)
+        self.screens = ScreenBridge(service)
         self.base_url = "http://127.0.0.1"
 
     def base_url_for(self, headers: Mapping[str, str]) -> str:
@@ -292,6 +294,9 @@ class RestApi:
         terminal_response = self.terminals.route(method, path, headers, body, query=query)
         if terminal_response is not None:
             return terminal_response
+        screen_response = self.screens.route(method, path, headers, body, query=query)
+        if screen_response is not None:
+            return screen_response
         ui = dashboard.PAGES
         documents: dict[str, Callable[[], HttpResponse]] = {
             "/": lambda: self.home(query, headers, base_url),
@@ -589,6 +594,13 @@ class RestApi:
                 "rest_only": True,
                 "requires": "listener capabilities.terminal version 1",
             },
+            "screens": {
+                "endpoint": f"{base_url}/v1/screens",
+                "dashboard": f"{base_url}/ui/screen",
+                "protocol_version": 1,
+                "rest_only": True,
+                "requires": "listener capabilities.screen version 1 (Windows interactive desktop)",
+            },
             "mcp": {
                 "endpoint": f"{base_url}{MCP_PATH}",
                 "transport": "streamable-http",
@@ -612,6 +624,149 @@ class RestApi:
 
 def _title(route: Route) -> str:
     return _STREAM_TITLE if route.operation == STREAM_JOB else REST_OPERATIONS[route.operation].title
+
+
+_SCREEN_SETTINGS: dict[str, Any] = {
+    "display": {
+        "type": ["integer", "null"],
+        "minimum": 0,
+        "maximum": 64,
+        "description": "1-based display index from the listener's layout; 0 is all displays; null is the primary.",
+    },
+    "view_only": {"type": "boolean", "default": False},
+    "quality": {"type": "string", "enum": ["auto", "speed", "quality"], "default": "auto"},
+    "max_width": {"type": "integer", "minimum": 64, "maximum": 16384, "default": 1920},
+    "max_height": {"type": "integer", "minimum": 64, "maximum": 16384, "default": 1080},
+    "fps": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+    "clipboard": {
+        "type": "boolean",
+        "default": True,
+        "description": "Send remote clipboard text to the viewer after a remote copy.",
+    },
+}
+
+
+def _screen_paths(example: guide.Example) -> dict[str, Any]:
+    """OpenAPI paths for the REST-only Screen Control bridge (protocol v1)."""
+    owner = {"owner": {"type": "string", "minLength": 16, "maxLength": 128}}
+    actions: dict[str, tuple[str, dict[str, Any], list[str], str]] = {
+        "open": (
+            "Open a Screen Control session",
+            {
+                **owner,
+                "target": {"type": "string"},
+                "request_id": {"type": "string", "minLength": 16, "maxLength": 128},
+                "purpose": PURPOSE_PARAM.json_schema(),
+                "lease_id": {"type": "string", "description": "Lease id for this screen's target."},
+                **_SCREEN_SETTINGS,
+            },
+            ["owner", "target", "request_id"],
+            "Opens a Relay WebSocket to a listener that advertises capabilities.screen version 1 and "
+            "returns its display layout, the stream size and epoch, and its Downloads folder.",
+        ),
+        "stream": (
+            "Stream a Screen Control session",
+            owner,
+            ["owner"],
+            "Chunked application/octet-stream of messages: a kind byte (1 JSON, 2 binary screen update), a "
+            "4-byte big-endian length, then the payload. Opening a new stream replaces the old one and asks "
+            "the listener for a full frame.",
+        ),
+        "input": (
+            "Send pointer and keyboard input",
+            {
+                **owner,
+                "seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Increasing per session; repeats are ignored.",
+                },
+                "epoch": {
+                    "type": "integer",
+                    "description": "Stream epoch the pointer coordinates belong to.",
+                },
+                "events": {"type": "array", "maxItems": 512, "items": {"type": "object"}},
+                "ack": {"type": "integer", "minimum": 0, "description": "Last rendered screen update."},
+            },
+            ["owner", "seq"],
+            "Events: move, down, up, wheel (x, y in stream pixels), key (KeyboardEvent.code, down), text, "
+            "locks, and release (lets go of every pressed key and button).",
+        ),
+        "control": (
+            "Change Screen Control settings or the clipboard",
+            {
+                **owner,
+                "action": {"type": "string", "enum": list(CONTROL_ACTIONS)},
+                "text": {
+                    "type": "string",
+                    "description": "Clipboard text for action=clipboard (512 KiB max).",
+                },
+                **_SCREEN_SETTINGS,
+            },
+            ["owner", "action"],
+            "settings, refresh (full frame), clipboard (set remote text), clipboard_get, pause, resume, presence.",
+        ),
+        "files": (
+            "Upload a dropped file to the remote machine",
+            {
+                **owner,
+                "action": {"type": "string", "enum": ["begin", "chunk", "commit", "cancel"]},
+                "name": {"type": "string"},
+                "size": {"type": "integer", "minimum": 0},
+                "upload_id": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+                "data_b64": {"type": "string", "description": "At most 4 MiB per chunk, in order."},
+                "directory": {"type": "string", "description": "Absolute Windows folder for commit."},
+                "overwrite": {"type": "boolean", "default": False},
+            },
+            ["owner", "action"],
+            "Stages the file on the hub in chunks, then commit starts the verified, resumable upload_file job "
+            "and returns its job_id. Existing files are never replaced unless overwrite is true.",
+        ),
+        "close": ("Close a Screen Control session", owner, ["owner"], "Ends the session and releases input."),
+    }
+    paths: dict[str, Any] = {}
+    for action, (summary, properties, required, description) in actions.items():
+        path = "/v1/screens" if action == "open" else f"/v1/screens/{{screen_id}}/{action}"
+        spec: dict[str, Any] = {
+            "operationId": f"screen_{action}",
+            "summary": summary,
+            "description": "REST-only Screen Control protocol v1 for the dashboard. " + description,
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {"type": "object", "required": required, "properties": properties},
+                    }
+                },
+            },
+            "responses": {
+                "200": {"description": "OK", "content": {"application/json": {"schema": {"type": "object"}}}},
+                **{
+                    str(status): {"$ref": "#/components/responses/Error"}
+                    for status in (400, 403, 404, 409, 410, 413, 415, 429, 502)
+                },
+            },
+        }
+        if action == "open":
+            spec["requestBody"]["content"]["application/json"]["example"] = {
+                "target": example.target_id,
+                "owner": "example-owner-0123456789",
+                "request_id": "example-request-0123456789",
+                "view_only": True,
+                "purpose": guide.EXAMPLE_PURPOSE,
+            }
+        else:
+            spec["parameters"] = [
+                {"name": "screen_id", "in": "path", "required": True, "schema": {"type": "string"}}
+            ]
+        if action == "stream":
+            spec["responses"]["200"] = {
+                "description": "Live session messages",
+                "content": {"application/octet-stream": {}},
+            }
+        paths[path] = {"post": spec}
+    return paths
 
 
 # ---- OpenAPI ------------------------------------------------------------------
@@ -1115,6 +1270,7 @@ def openapi_document(service: HubService, base_url: str) -> dict[str, Any]:
             }
             spec["description"] += " Optional purpose is hub-only metadata; history resets on hub restart."
         paths[path] = {"post": spec}
+    paths.update(_screen_paths(example))
     paths["/healthz"] = {
         "get": {
             "operationId": "health",

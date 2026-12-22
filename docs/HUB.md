@@ -273,6 +273,126 @@ Chromium system libraries are required
 (`uv run --with playwright==1.64.1 python -m playwright install-deps chromium` on a new Linux host).
 This suite is also a PR CI gate. Native Windows tests cover the ConPTY adapter and packaging.
 
+## Screen Control
+
+Open **Screen Control** in the sidebar at `/ui/screen`, or a HYCO's **Screen** action, to see a
+Windows listener's displays live and use its mouse, keyboard, and clipboard, like a remote desktop.
+Nothing else is installed on either machine: the listener shares its screen over its own Hybrid
+Connection, and any hub that holds a Send key for that Hybrid Connection can connect. Choose a
+machine, optionally **View only**, and select **Connect**.
+
+- **Displays.** The picker lists each display with its size and position, primary first, plus **All
+  displays**. Switching is immediate. Clicks land on the pixel you aimed at across mixed DPI
+  scaling, portrait displays, and displays left of or above the primary.
+- **Mouse.** Move, left, right, middle, back, and forward buttons, double-click, drag, and vertical
+  and horizontal wheel. The remote cursor is drawn over the picture.
+- **Keyboard.** Keys are sent by physical position (`KeyboardEvent.code` to a scan code), so
+  shortcuts work whatever keyboard layout either machine uses. Text from input methods and virtual
+  keyboards is typed as Unicode, and Caps Lock and Num Lock follow your keyboard. **Fullscreen**
+  locks the keyboard so Win, Alt+Tab, and Esc reach the remote machine; outside full screen, the
+  **Keys** menu sends Win, Alt+Tab, Ctrl+Esc, Ctrl+Shift+Esc, and PrtScn.
+- **No stuck keys.** Held keys and buttons are released on the remote machine when the screen loses
+  focus, the tab is hidden, **View only** is turned on, or the session ends for any reason.
+- **Clipboard.** **Send clipboard** and **Get clipboard** copy text either way, Ctrl+V pastes your
+  clipboard text on the remote machine, and text copied there is copied to your clipboard while the
+  page has focus. Up to 512 KiB of text.
+- **Files.** Drop files on the screen, or use **Upload…**, to upload them to the remote user's
+  Downloads folder (or another folder you type) with the verified, resumable file-transfer job. An
+  existing file is never replaced silently: choose **Keep both** or **Replace**. The hub deletes its
+  staged copy once the upload succeeds.
+- **Quality.** **Auto** sends moving content quickly and sharpens it once the screen rests;
+  **Speed** and **Quality** fix the trade-off. **Fit** scales the picture to the page; **1:1** shows
+  remote pixels. The bar shows frames per second, KB/s, the Relay round trip, and input latency.
+
+The person at the remote machine sees a banner at the top of the primary display that names who is
+viewing or controlling the screen. Its **Stop** button ends every session at once. The banner is
+left out of the picture that viewers see.
+
+A session ends when you select **Disconnect** or leave the page, when the person at the machine
+selects **Stop**, after 60 minutes without activity (a visible Screen Control page counts as
+activity; a hidden tab does not), and when the hub or the listener stops. After a brief network drop
+the page reattaches to the same session. If the hub's Relay connection to the listener drops, the
+page says so; select **Connect** again.
+
+Like Remote Exec, Connect never acquires a lease: on a leased machine it shows a heads-up, and the
+optional `lease_id` follows the advisory [lease](#lease-a-devbox) rules.
+
+### Turn Screen Control on or off
+
+A listener offers Screen Control, advertised as `capabilities.screen`, when it runs on Windows in an
+interactive desktop session. That is the default for the `PrivyServer` logon task in
+[Scheduled tasks](SCHEDULED_TASKS.md#listener-on-each-remote-machine). It is never offered by
+listeners that run as a service (session 0) or on Linux. Run `privy server --no-screen`, or set
+`PRIVY_SCREEN=0`, to turn it off. The listener logs `Screen Control: on (4 displays)` or the reason
+it is off when it starts.
+
+A Send key for a listener's Hybrid Connection already lets its holder run any code as the listener's
+user, so Screen Control adds no new trust; there is no separate prompt to accept a connection. The
+banner is the local user's notice and off switch. Give hubs on other machines a Send-only rule.
+Input reaches elevated windows only when the listener itself runs elevated, as the `PrivyServer`
+task does (`-RunLevel Highest`).
+
+### Screen Control protocol and packaging
+
+Each session is one persistent Hybrid Connection WebSocket, not a series of HTTP requests, so screen
+updates are not limited to the 64 KiB inline HTTP body. The hub connects as a sender
+(`sb-hc-action=connect`). The listener receives an `accept` frame on its control channel and
+connects to the single-use rendezvous address on its own thread, never on the control loop. It turns
+the connection away with HTTP 403 when Screen Control is off. Hybrid Connections bill listener hours
+and data transfer, not messages.
+
+Protocol version 1 starts with a JSON `hello` (`kind="screen"`, `protocol_version=1`) that the
+listener answers with `ready` and its display layout. Screen updates are binary: a 4-byte big-endian
+header length, a JSON header (`seq`, `epoch`, `width`, `height`, `key`, `final`, and tile
+rectangles), then a JPEG for every tile that changed, in messages of at most 256 KiB. At most four
+updates (about 4 MiB) wait for the viewer's `ack`, so capture never outruns the Relay. The `epoch`
+changes with every display or size change, so a click aimed at the old picture is dropped instead of
+landing on the wrong display. Everything else is a JSON message: `input`, `ack`, `settings`,
+`refresh`, `clipboard`, `clipboard_get`, `pause`, `resume`, `presence`, `ping`, and `close` from the
+viewer; `geometry`, `displays`, `cursor`, `clipboard`, `state`, `notice`, `pong`, `heartbeat`,
+`error`, and `closed` from the listener.
+
+The listener captures one display (or all of them) with GDI as a per-monitor DPI-aware thread, finds
+changed rows with `memcmp`, re-renders only the changed tiles (pixel-identical to scaling the whole
+frame), and JPEG-encodes them with Pillow. A static screen sends nothing, and capture slows to about
+three checks a second until something changes. Input uses `SendInput` with absolute virtual-desktop
+coordinates, scan codes, and Unicode text. Each input message holds at most 512 events and 16,384
+characters of text. View only is enforced by the listener, not only the page.
+
+The browser never talks to the Relay. It uses same-origin, JSON-only routes:
+
+| Route                           | Purpose                                                                                     |
+| ------------------------------- | ------------------------------------------------------------------------------------------- |
+| `POST /v1/screens`              | Open: `target`, `owner`, `request_id`, `display`, `view_only`, `quality`, sizes, `lease_id` |
+| `POST /v1/screens/{id}/stream`  | Chunked `application/octet-stream`: `[kind u8][length u32][payload]`, 1 JSON, 2 update      |
+| `POST /v1/screens/{id}/input`   | `seq`, `epoch`, `events`, and the last rendered update as `ack`                             |
+| `POST /v1/screens/{id}/control` | `settings`, `refresh`, `clipboard`, `clipboard_get`, `pause`, `resume`, `presence`          |
+| `POST /v1/screens/{id}/files`   | Upload a dropped file: `begin`, `chunk` (4 MiB, in order), `commit`, `cancel`               |
+| `POST /v1/screens/{id}/close`   | End the session and release input                                                           |
+
+Owner tokens travel only in JSON bodies. The page draws updates on a canvas with
+`createImageBitmap`, so the dashboard keeps its strict Content Security Policy. Frames, keystrokes,
+and clipboard text are never logged or audited: `audit.jsonl` records `screen.open`, `screen.close`,
+and `screen.upload` metadata, and stream and input calls are logged at DEBUG only. A listener serves
+three sessions at a time and a hub sixteen.
+
+Pillow is a Windows-only dependency, bundled into `privy.exe`. The banner is a native Win32 window,
+so no GUI toolkit is packaged. `./scripts/check_hub_browser.sh` runs `test_hub_screen_browser.py` in
+Chromium against a synthetic desktop. On Windows, `test_screen_windows.py` checks the scan-code
+table and captures every display; with `PRIVY_TEST_DESKTOP_INPUT=1` it also moves the real mouse to
+every corner of every display and round-trips the clipboard, restoring both afterwards.
+
+### Screen Control limitations
+
+- The lock screen, UAC prompts (the secure desktop), and Ctrl+Alt+Del are out of reach: seeing and
+  controlling them needs a service running as SYSTEM, as TeamViewer installs. The page says when the
+  remote desktop is locked and resumes when it returns.
+- Listeners run on Windows only. There is no audio, and the clipboard carries text only; drop files
+  to copy them.
+- GDI capture costs about 6 ns per pixel: a moving 4K display streams at about 15 frames per second
+  and **All displays** at about 8. Desktop Duplication would be faster and is not used yet.
+- An app that confines the mouse pointer, such as a full-screen game, confines remote clicks too.
+
 ## Use it from an LLM
 
 Everything is plain HTTP:
@@ -885,6 +1005,9 @@ Relay request.
   uses a freshly minted one-hour SAS token (or the configured pre-minted token).
 - `audit.jsonl` records each job's target, origin (`rest` or `mcp`), language, the first 4 KiB of
   code with its SHA-256, and the outcome.
+- Screen Control lets anyone who can use the hub see and control the desktop of every Windows
+  listener it holds a key for. Screen images, keystrokes, and clipboard text are never logged or
+  audited; the person at the remote machine sees a banner and can stop the session.
 - Approve `run`, `broadcast`, and transfers in your MCP client unless you trust what it will do.
 
 ## Troubleshooting
@@ -898,4 +1021,5 @@ Relay request.
 | `target ... is ambiguous`       | Use one of the listed ids, or the full `<relay>/<hybrid connection>` id.        |
 | A stream prints nothing         | Add `-N` to curl. Without it, curl may buffer the output until the job ends.    |
 | `cannot start the hub ... 7748` | Another process uses the port. Pass `--port` and update the MCP registration.   |
+| No Screen Control machines      | The listener runs as a service, on Linux, with `--no-screen`, or is too old.    |
 | Copilot does not list the tools | Check `copilot mcp list`, then `privy hub status`, then the hub console.        |

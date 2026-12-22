@@ -85,6 +85,8 @@ The standalone executables bundle Python for `--python --mode inprocess`.
   namespaces for credential isolation.
 - The Windows server does not provide Linux's PID/proc namespace isolation. It still removes Relay
   secrets from its process environment after startup.
+- Screen Control on a Windows listener needs Pillow, which the Windows executable bundles and the
+  Python package installs on Windows. It needs no other software on either machine.
 
 ## Build from source
 

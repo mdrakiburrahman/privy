@@ -6,6 +6,9 @@ import sys
 from PyInstaller.utils.hooks import collect_data_files
 
 terminal_data = collect_data_files("winpty", includes=["*.exe"]) if sys.platform == "win32" else []
+screen_imports = (
+    ["privy.screen_windows", "PIL.Image", "PIL.ImageChops", "PIL.JpegImagePlugin"] if sys.platform == "win32" else []
+)
 
 a = Analysis(
     ["src/privy/__main__.py"],
@@ -41,6 +44,11 @@ a = Analysis(
         "privy.terminal",
         "privy.terminal_backends",
         "privy.hub.terminals",
+        "privy.hub.screens",
+        "privy.hub.screen_control",
+        "privy.screen",
+        "privy._wschannel",
+        *screen_imports,
         "privy._logfmt",
         "privy._relay",
         "websocket",

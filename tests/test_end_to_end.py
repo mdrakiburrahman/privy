@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import time
 import uuid
 
 import pytest
+from screen_fakes import presses, unpack_update
 
 from privy import RELAY_RESPONSE_LIMIT_S, CommandSpec, RelayClient, create_sas_token
 
@@ -142,3 +144,37 @@ def test_cli_executes_through_the_relay(relay_server):
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == marker
+
+
+def test_screen_control_session_over_a_relay_websocket(relay_client: RelayClient, screen_desktop):
+    channel = relay_client.open_channel(timeout_s=30, name="e2e")
+
+    def receive(kind):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            message = channel.recv(deadline - time.monotonic())
+            if isinstance(message, kind):
+                return message
+        raise AssertionError(f"no {kind.__name__} message arrived")
+
+    try:
+        hello = {
+            "type": "hello",
+            "kind": "screen",
+            "protocol_version": 1,
+            "viewer": {"user": "e2e", "host": "ci"},
+        }
+        channel.send(json.dumps({**hello, "display": 2, "max_width": 240, "max_height": 320}))
+        ready = json.loads(receive(str))
+        assert (ready["type"], ready["display"], ready["width"], ready["height"]) == ("ready", 2, 240, 320)
+        header, tiles = unpack_update(receive(bytes))
+        assert header["key"] and tiles
+        click = [{"t": "down", "x": 0, "y": 0, "b": "left"}, {"t": "up", "x": 0, "y": 0, "b": "left"}]
+        channel.send(json.dumps({"type": "input", "epoch": ready["epoch"], "seq": 1, "events": click}))
+        screen_desktop.wait_for(lambda events: ("left", (-479, 41)) in presses(events))
+        channel.send(json.dumps({"type": "close"}))
+        while (message := json.loads(receive(str)))["type"] != "closed":
+            pass
+        assert message["reason"] == "viewer_closed"
+    finally:
+        channel.close()

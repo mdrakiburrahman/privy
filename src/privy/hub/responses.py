@@ -38,6 +38,8 @@ class HttpResponse:
     note: str | None = None
     #: Which client surface made the call (``rest``, ``mcp``, ``ui``, ``health``); derived when unset.
     surface: str | None = None
+    #: A high-frequency call (Screen Control input and streams): debug-logged and left out of metrics.
+    quiet: bool = False
 
     def body(self) -> bytes:
         if self.text is not None:

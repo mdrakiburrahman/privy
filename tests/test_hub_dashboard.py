@@ -467,13 +467,14 @@ def test_hycos_page_leads_with_colored_status_last_used_and_last_seen_online(hub
 
 
 @pytest.mark.parametrize(
-    "path", ["/ui", "/ui/hycos", "/ui/relay-sas", "/ui/leases", "/ui/exec", "/ui/logs", "/ui/jobs"]
+    "path",
+    ["/ui", "/ui/hycos", "/ui/relay-sas", "/ui/leases", "/ui/exec", "/ui/screen", "/ui/logs", "/ui/jobs"],
 )
 def test_all_sidebar_links_have_consistent_decorative_icons(hub, path):
     text = html_of(hub.call("GET", path, headers=BROWSER))
     sidebar = re.search(r'<aside class="sidebar">([\s\S]*?)</aside>', text).group(1)
     links = re.findall(r'<a href="([^"]*)"[^>]*>([\s\S]*?)</a>', sidebar)
-    assert len(links) == 11
+    assert len(links) == 12
     for _, content in links:
         assert content.count("<svg ") == 1
         assert 'viewBox="0 0 24 24"' in content
@@ -486,6 +487,7 @@ def test_all_sidebar_links_have_consistent_decorative_icons(hub, path):
         "/ui/relay-sas",
         "/ui/leases",
         "/ui/exec",
+        "/ui/screen",
         "/ui/logs",
         "/ui/jobs",
         "/llms.txt",

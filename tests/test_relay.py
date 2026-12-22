@@ -8,6 +8,8 @@ from privy._relay import (
     RelayTokenAudienceError,
     RelayTokenError,
     RelayTokenExpiredError,
+    create_connect_url,
+    create_reject_url,
     create_sas_token,
     mint_relay_sas,
     parse_relay_connection_string,
@@ -203,3 +205,25 @@ def test_redact_relay_secrets_handles_raw_and_url_encoded_tokens():
     redacted_url = redact_relay_secrets(f"failed {url}")
     assert "sig%3D" not in redacted_url
     assert "sb-hc-token=<redacted>" in redacted_url
+
+
+def test_websocket_connect_url_lets_the_relay_pick_the_connection_id():
+    url = urlsplit(
+        create_connect_url("contoso.servicebus.windows.net", "desktop", "SharedAccessSignature sr=a&sig=b")
+    )
+    assert (url.scheme, url.netloc, url.path) == ("wss", "contoso.servicebus.windows.net", "/$hc/desktop")
+    assert parse_qs(url.query) == {
+        "sb-hc-action": ["connect"],
+        "sb-hc-token": ["SharedAccessSignature sr=a&sig=b"],
+    }
+    rejected = create_reject_url(
+        "wss://contoso.servicebus.windows.net/$hc/desktop?sb-hc-action=accept&sb-hc-id=1",
+        403,
+        "Screen Control is off",
+    )
+    assert parse_qs(urlsplit(rejected).query) == {
+        "sb-hc-action": ["accept"],
+        "sb-hc-id": ["1"],
+        "sb-hc-statusCode": ["403"],
+        "sb-hc-statusDescription": ["Screen Control is off"],
+    }

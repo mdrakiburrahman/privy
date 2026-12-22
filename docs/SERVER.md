@@ -124,6 +124,20 @@ privy server --proxy-target http://127.0.0.1:8080
 
 See [HTTP proxy](PROXY.md) for the client side.
 
+## Screen Control
+
+On Windows, the listener shares the machine's displays, mouse, keyboard, and clipboard with hubs
+that hold a Send key for its Hybrid Connection. See [Screen Control](HUB.md#screen-control) for the
+viewer. It is on by default when the listener runs in an interactive desktop session, and never
+offered in session 0 (services) or on Linux. Turn it off with `--no-screen`, `PRIVY_SCREEN=0`, or
+`RelayServer(..., screen=False)`. The startup log says whether it is on and why not.
+
+While anyone is connected, a banner at the top of the primary display names each viewer and whether
+they view or control the screen; its **Stop** button ends every session. Each session runs on its
+own Relay WebSocket and threads, so it never slows down jobs or file transfers. A listener serves
+three sessions at a time, releases any keys or buttons a viewer left pressed when a session ends,
+and ends sessions after 60 minutes without activity.
+
 ## Listener info
 
 A request body of `{"kind": "listener_info"}` returns the listener's host name, OS, user, working

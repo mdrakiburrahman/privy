@@ -206,14 +206,19 @@ class HubApp:
         if method == "POST" and path == MCP_PATH:
             return "MCP " + _describe_mcp(body)
         label = f"REST {method} {_printable(unquote(target))}"
-        if path and (path == "/v1/terminals" or path.startswith("/v1/terminals/")):
+        if path and any(
+            path == prefix or path.startswith(prefix + "/") for prefix in ("/v1/terminals", "/v1/screens")
+        ):
             return label
         return f"{label} {_describe_body(body)}" if body else label
 
     def log_call(self, method: str, target: str, body: bytes, response: HttpResponse, seconds: float) -> None:
         surface = response.surface or "rest"
-        self.service.metrics.call(surface, response.status, seconds)
         outcome = f"{response.status} {response.note}" if response.note else str(response.status)
+        if response.quiet and response.status < 400:
+            log.debug("%s -> %s (%.3fs)", self.describe(method, target, body), outcome, seconds)
+            return
+        self.service.metrics.call(surface, response.status, seconds)
         if surface == "ui" and response.status < 400:
             # The dashboard refreshes itself every few seconds; keep the console for real work.
             log.debug("%s -> %s (%.3fs)", self.describe(method, target, body), outcome, seconds)
@@ -361,6 +366,7 @@ class HubRuntime:
 
     def shutdown(self) -> None:
         self.app.rest.terminals.close()
+        self.app.rest.screens.close()
         self.server.shutdown()
         self.server.server_close()
         self.service.listener_infos.flush()
@@ -396,6 +402,7 @@ def build_hub(
     )
     service.metrics.restore(home / AUDIT_FILENAME)
     app = HubApp(service, port=port)
+    app.rest.screens.set_staging_root(home / "screen-uploads")
     server = HubHTTPServer((host, port), app)
     app.set_port(server.server_address[1])
     runtime = HubRuntime(service=service, server=server, app=app, home=home, relays_file=relays_path)

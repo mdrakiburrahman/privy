@@ -19,6 +19,9 @@ Hybrid Connection pattern used in the reference ``relay-demo``:
   Without this a single slow request — notably a
   long-polling ``action="poll"`` — would stall every other sender. For
   rendezvous requests we hand the whole exchange to the pool.
+* A sender WebSocket (Relay ``connect``) arrives as an ``accept`` frame. Screen
+  Control connects to its single-use address on a dedicated thread and serves
+  the session there; nothing is written to the control socket.
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ from privy.executor import execute, seed_inprocess_globals, set_echo_output
 from privy.info import LISTENER_INFO_KIND, collect_listener_info
 from privy.protocol import ExecRequest, ExecResponse
 from privy.proxy import PROXY_KIND, ProxyRequest, handle_proxy_request
+from privy.screen import ScreenManager
 from privy.terminal import TerminalManager
 from privy.transfer import FILE_TRANSFER_KIND, handle_transfer_request
 
@@ -171,6 +175,8 @@ class RelayServer:
         proxy_target: str | None = None,
         inprocess_globals: dict[str, Any] | None = None,
         echo_output: bool = True,
+        screen: bool | None = None,
+        screen_manager: ScreenManager | None = None,
     ) -> None:
         # NOTE: a long-polling ``action="poll"`` occupies a worker for the
         # duration of its wait, so the pool must comfortably exceed the number
@@ -189,6 +195,7 @@ class RelayServer:
         self._token_expires_at: int | None = None
         self._started_at = time.time()
         self._terminals = TerminalManager()
+        self._screens = screen_manager if screen_manager is not None else ScreenManager(enabled=screen)
 
         # Output of every job is copied to this process's stdout/stderr (prefixed
         # with the job id) as it is produced; pass False for shared/sensitive logs.
@@ -212,6 +219,7 @@ class RelayServer:
         """Signal the serve loop to exit after the current iteration."""
         self._stop.set()
         self._terminals.close()
+        self._screens.close()
 
     def wait_until_listening(self, timeout: float | None = None) -> bool:
         """Block until the listener websocket is connected (useful for tests)."""
@@ -222,6 +230,7 @@ class RelayServer:
         _ensure_default_logging()
         backoff = 1.0
         self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="privy-worker")
+        log.info("Screen Control: %s", self._screens.describe())
         try:
             while not self._stop.is_set():
                 try:
@@ -244,6 +253,7 @@ class RelayServer:
                     backoff = min(backoff * 2, 30.0)
         finally:
             self._terminals.close()
+            self._screens.close()
             if self._pool is not None:
                 self._pool.shutdown(wait=False, cancel_futures=True)
                 self._pool = None
@@ -290,6 +300,12 @@ class RelayServer:
                     frame: dict[str, Any] = json.loads(raw)
                 except json.JSONDecodeError:
                     log.debug("Dropping non-JSON control frame: %r", raw)
+                    continue
+
+                accept_meta = frame.get("accept") if isinstance(frame, dict) else None
+                if isinstance(accept_meta, dict):
+                    # A sender opened a WebSocket; it is accepted on its own thread.
+                    self._screens.accept(accept_meta)
                     continue
 
                 req_meta = frame.get("request")
@@ -487,6 +503,7 @@ class RelayServer:
                         started_at=self._started_at,
                         proxy_enabled=bool(self._proxy_target),
                         terminal_capabilities=self._terminals.capabilities(),
+                        screen_capabilities=self._screens.capabilities(),
                     )
                 )
             if isinstance(raw_obj, dict) and raw_obj.get("kind") == "terminal":
