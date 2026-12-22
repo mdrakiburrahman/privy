@@ -142,7 +142,8 @@ def test_stream_input_and_settings_reach_the_listener_without_recording_content(
     assert call(hub, "close").payload["state"] == "closed"
     assert stream.next(KIND_JSON, "closed")
     stream.thread.join(5)
-    assert not stream.thread.is_alive() and not desktop.pressed_keys
+    assert not stream.thread.is_alive()
+    desktop.wait_for(lambda _: not desktop.pressed_keys)
     audit = hub.audit_path.read_text(encoding="utf-8")
     assert '"screen.open"' in audit and '"screen.close"' in audit
     assert "secret clipboard" not in audit and "KeyS" not in audit and OWNER not in audit

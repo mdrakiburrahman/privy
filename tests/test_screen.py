@@ -281,7 +281,7 @@ def test_pressed_input_is_released_when_control_stops():
 
 def test_idle_session_ends_and_releases_input():
     desktop = SyntheticDesktop()
-    viewer = Viewer(manager_for(desktop, idle_ttl_s=0.5))
+    viewer = Viewer(manager_for(desktop, idle_ttl_s=1.0))
     viewer.input({"t": "key", "code": "AltLeft", "down": True})
     assert viewer.expect("closed", timeout=5)["reason"] == "idle"
     assert ("key", "AltLeft", False) in desktop.events and not desktop.pressed_keys
