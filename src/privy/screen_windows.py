@@ -9,12 +9,13 @@ layout decides what a key types, as on a local keyboard.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from ctypes import wintypes as wt
 from typing import Any
 
@@ -482,7 +483,11 @@ _tls = threading.local()
 
 
 def dpi_aware() -> None:
-    """Make the calling thread per-monitor DPI aware (v2) so coordinates are physical pixels."""
+    """Make the calling thread per-monitor DPI aware (v2) so coordinates are physical pixels.
+
+    Only Screen Control's own threads call this: other listener threads run submitted code, which
+    keeps the process's own DPI behavior.
+    """
     if getattr(_tls, "dpi_aware", False):
         return
     _tls.dpi_aware = True
@@ -492,6 +497,21 @@ def dpi_aware() -> None:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except (AttributeError, OSError):
         user32.SetProcessDPIAware()
+
+
+@contextlib.contextmanager
+def _physical_pixels() -> Iterator[None]:
+    """Per-monitor DPI awareness for one call on any thread, restoring that thread's setting."""
+    if getattr(_tls, "dpi_aware", False) or _SetThreadDpiAwarenessContext is None:
+        dpi_aware()
+        yield
+        return
+    previous = _SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    try:
+        yield
+    finally:
+        if previous:
+            _SetThreadDpiAwarenessContext(ctypes.c_void_p(previous))
 
 
 def support() -> tuple[bool, str | None]:
@@ -518,8 +538,7 @@ def support() -> tuple[bool, str | None]:
 
 
 def monitors() -> list[Monitor]:
-    """Attached displays, primary first, then left to right and top to bottom."""
-    dpi_aware()
+    """Attached displays in physical pixels, primary first, then left to right and top to bottom."""
     found: list[Monitor] = []
 
     def collect(handle: Any, _dc: Any, _rect: Any, _data: Any) -> bool:
@@ -539,7 +558,8 @@ def monitors() -> list[Monitor]:
             )
         return True
 
-    _EnumDisplayMonitors(None, None, MONITORENUMPROC(collect), 0)
+    with _physical_pixels():
+        _EnumDisplayMonitors(None, None, MONITORENUMPROC(collect), 0)
     found.sort(key=lambda m: (not m.primary, m.left, m.top))
     return found
 
@@ -649,7 +669,6 @@ class WindowsScreenBackend:
     """Capture, input, cursor, and clipboard for the interactive desktop this process runs on."""
 
     def __init__(self) -> None:
-        dpi_aware()
         self._cursor_shapes: dict[int, str] | None = None
 
     def monitors(self) -> list[Monitor]:

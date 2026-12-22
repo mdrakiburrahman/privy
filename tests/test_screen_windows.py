@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes
 import os
 import sys
+import threading
 
 import pytest
 
@@ -14,6 +14,8 @@ from privy.screen import virtual_bounds
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="the Screen Control backend is Windows-only")
 
 if sys.platform == "win32":
+    from ctypes import wintypes
+
     from privy import screen_windows
 
 #: Keys whose scan codes only exist on Japanese, Korean, and Brazilian keyboard layouts.
@@ -48,6 +50,27 @@ def backend():
     backend.release_thread()
 
 
+def test_listing_displays_leaves_the_calling_threads_dpi_awareness_alone():
+    user32 = ctypes.WinDLL("user32")
+    user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+    user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+
+    def awareness():
+        return user32.GetAwarenessFromDpiAwarenessContext(user32.GetThreadDpiAwarenessContext())
+
+    seen = []
+
+    def probe():
+        before = awareness()
+        screen_windows.WindowsScreenBackend().monitors()
+        seen.append((before, awareness()))
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join()
+    assert seen and seen[0][0] == seen[0][1]
+
+
 def test_every_display_captures_at_its_physical_size(backend):
     displays = backend.monitors()
     assert displays and displays[0].primary and sum(display.primary for display in displays) == 1
@@ -62,7 +85,7 @@ def test_every_display_captures_at_its_physical_size(backend):
     reason="moves the real mouse and borrows the clipboard; set PRIVY_TEST_DESKTOP_INPUT=1",
 )
 def test_pointer_reaches_every_corner_of_every_display_and_clipboard_round_trips(backend):
-    clip = ctypes.wintypes.RECT()
+    clip = wintypes.RECT()
     ctypes.windll.user32.GetClipCursor(ctypes.byref(clip))
     bounds = virtual_bounds(backend.monitors())
     if (clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top) != (
