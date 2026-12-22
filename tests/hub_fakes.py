@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from privy.client import ExecResult
+from privy.client import ExecResult, RelayHTTPError
 from privy.hub.app import Headers, HttpResponse, HubApp
 from privy.hub.config import RelaysStore
 from privy.hub.jobs import AuditLog, JobManager
@@ -95,6 +95,7 @@ class FakeListener:
         transfer: Callable[..., TransferResult] | None = None,
         hostname: str = "box",
         terminal: Callable[..., dict[str, Any]] | None = None,
+        screen: Any = None,
     ) -> None:
         if info is None and not legacy:
             info = {
@@ -118,6 +119,8 @@ class FakeListener:
         self.started = threading.Event()
         self.terminal = terminal
         self.terminal_requests: list[dict[str, Any]] = []
+        self.screen = screen
+        self.channels: list[Any] = []
 
 
 class FakeRelayClient:
@@ -139,6 +142,17 @@ class FakeRelayClient:
         if self.listener.terminal is None:
             raise AssertionError("terminal requested from an unsupported fake listener")
         return self.listener.terminal({**payload, "kind": "terminal", "protocol_version": 1})
+
+    def open_channel(self, *, timeout_s: float = 30.0, name: str = "connect") -> Any:
+        """A listener-side Screen Control session over an in-memory channel, as the Relay would join it."""
+        from screen_fakes import MemoryChannel
+
+        if self.listener.screen is None:
+            raise RelayHTTPError("relay connect failed: timed out", timed_out=True)
+        hub_end, listener_end = MemoryChannel.pair()
+        self.listener.channels.append(hub_end)
+        threading.Thread(target=self.listener.screen.serve, args=(listener_end,), daemon=True).start()
+        return hub_end
 
     def cancel(self, request, job_id: str) -> ExecResult:
         self.listener.cancelled.append(job_id)

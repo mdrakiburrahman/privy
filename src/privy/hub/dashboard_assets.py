@@ -409,6 +409,10 @@ JS = r"""
       document.dispatchEvent(new Event("remote-exec-refresh"));
       return;
     }
+    if ($("#screen-control")) {
+      document.dispatchEvent(new Event("screen-control-refresh"));
+      return;
+    }
     if (busy) return;
     busy = true;
     try {

@@ -339,6 +339,42 @@ def test_server_cli_removes_credentials_from_process_environment(monkeypatch, re
     assert captured["key"] == "key"
 
 
+@pytest.mark.parametrize(
+    ("argv", "environment", "expected"),
+    [
+        ([], None, None),
+        (["--no-screen"], None, False),
+        ([], "0", False),
+        ([], "off", False),
+        (["--screen"], "0", True),
+    ],
+)
+def test_server_screen_control_defaults_on_with_flag_and_environment_opt_outs(
+    monkeypatch, relay_args, argv, environment, expected
+):
+    captured = {}
+
+    class FakeServer:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr("privy.cli.RelayServer", FakeServer)
+    monkeypatch.setattr("privy.cli._server_reexec_required", lambda: False)
+    monkeypatch.setattr("privy.cli._harden_server_process", lambda: None)
+    if environment is None:
+        monkeypatch.delenv("PRIVY_SCREEN", raising=False)
+    else:
+        monkeypatch.setenv("PRIVY_SCREEN", environment)
+
+    assert main(["server", *relay_args, *argv]) == 0
+    assert captured["screen"] is expected
+    monkeypatch.setenv("PRIVY_SCREEN", "maybe")
+    assert main(["server", *relay_args]) != 0
+
+
 def test_server_reexec_uses_pipe_and_sanitized_process_metadata(monkeypatch):
     captured = {}
     relay = {

@@ -184,3 +184,42 @@ def test_reconnect_never_routes_old_worker_response_to_new_control_socket(monkey
     callbacks[0]()
     server._serve_once()
     assert new.closed and not new.sent
+
+
+def test_websocket_accepts_go_to_screen_control_without_touching_the_control_socket(monkeypatch):
+    accepted = []
+
+    class Screens:
+        def accept(self, meta):
+            accepted.append(meta)
+
+        def capabilities(self):
+            return None
+
+        def close(self):
+            pass
+
+    class Connection(FakeWebSocket):
+        def __init__(self, frames):
+            super().__init__()
+            self.frames = iter(frames)
+
+        def settimeout(self, timeout):
+            pass
+
+        def recv(self):
+            return next(self.frames)
+
+    accept = {
+        "address": "wss://relay/$hc/desktop?sb-hc-action=accept&sb-hc-id=1",
+        "id": "1",
+        "connectHeaders": {},
+    }
+    control = Connection([json.dumps({"accept": accept}), json.dumps({"accept": "malformed"}), ""])
+    server = RelayServer(namespace="ns", path="path", keyrule="rule", key="key", screen_manager=Screens())
+    server._listen_url = lambda: "wss://fake/control"
+    server._control_readable = lambda ws: True
+    monkeypatch.setattr("privy.server.websocket.create_connection", lambda url: control)
+    server._serve_once()
+    assert accepted == [accept]
+    assert control.sent == [] and control.closed

@@ -14,15 +14,18 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import requests
+import websocket
 from urllib3.util.ssl_ import create_urllib3_context
 
 from privy._relay import (
     DEFAULT_TOKEN_TTL_SECONDS,
     RelayCredential,
     TokenProvider,
+    create_connect_url,
     create_http_send_url,
     redact_relay_secrets,
 )
+from privy._wschannel import WebSocketChannel
 from privy.batch import (
     DEFAULT_MAX_PARALLEL,
     BatchResult,
@@ -555,6 +558,27 @@ class RelayClient:
             json.dumps({**payload, "kind": "terminal", "protocol_version": 1}),
             http_timeout_s=20.0,
         )
+
+    def open_channel(self, *, timeout_s: float = 30.0, name: str = "connect") -> WebSocketChannel:
+        """Open a persistent two-way WebSocket to the listener (the Hybrid Connection ``connect`` role).
+
+        The listener decides what the socket is for from the first message (Screen Control sends a
+        ``hello``). Fails with :class:`RelayHTTPError` when the Relay or the listener turns it away.
+        """
+        token, _ = self._credential.resolve()
+        url = create_connect_url(self._credential.namespace, self._credential.path, token)
+        try:
+            ws = websocket.create_connection(url, timeout=timeout_s)
+        except websocket.WebSocketBadStatusException as exc:
+            raise RelayHTTPError(
+                f"relay connect failed: HTTP {exc.status_code}", status_code=exc.status_code
+            ) from None
+        except (OSError, websocket.WebSocketException) as exc:
+            raise RelayHTTPError(
+                f"relay connect failed: {redact_relay_secrets(str(exc)) or type(exc).__name__}",
+                timed_out=isinstance(exc, (TimeoutError, websocket.WebSocketTimeoutException)),
+            ) from None
+        return WebSocketChannel(ws, name=name)
 
     def _send_raw(self, request: ExecRequest, *, http_timeout_s: float | None = None) -> ExecResponse:
         started = time.monotonic()

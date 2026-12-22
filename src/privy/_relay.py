@@ -229,6 +229,23 @@ def create_http_send_url(service_namespace: str, entity_path: str, token: str | 
     return url
 
 
+def create_connect_url(service_namespace: str, entity_path: str, token: str | None = None) -> str:
+    """Sender WebSocket URL for a Hybrid Connection ``connect`` (a persistent, two-way socket).
+
+    No ``sb-hc-id``: with a caller-chosen id the Relay rejects the listener's accept as too late.
+    """
+    url = f"wss://{service_namespace}/$hc/{entity_path}?sb-hc-action=connect"
+    if token:
+        url += "&sb-hc-token=" + urllib.parse.quote(token)
+    return url
+
+
+def create_reject_url(accept_address: str, status_code: int, description: str) -> str:
+    """The accept address that turns an incoming WebSocket away with an HTTP status for the sender."""
+    query = urllib.parse.urlencode({"sb-hc-statusCode": status_code, "sb-hc-statusDescription": description})
+    return accept_address + ("&" if "?" in accept_address else "?") + query
+
+
 @dataclass(frozen=True)
 class RelayConnectionString:
     namespace: str

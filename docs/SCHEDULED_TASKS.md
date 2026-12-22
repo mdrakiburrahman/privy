@@ -339,6 +339,10 @@ Re-running the script is safe. It keeps the existing executable unless it is mis
 `-UpdateBinary` to download the latest release and restart the listener with it. Listeners upgraded
 to privy 0.2.0 or later report their host name, OS, user, and runtimes to the hub.
 
+Because the task runs in your interactive session with highest privileges, the listener offers
+[Screen Control](HUB.md#screen-control), including input into elevated windows. To turn it off, add
+`--no-screen` to the `server -v` line of the launcher.
+
 `privy.exe` is unsigned, so Microsoft Defender's ransomware protection refuses to let Windows
 PowerShell start a newly downloaded copy ("Access is denied"). PowerShell 7 may start it, and once
 it has run it starts from anywhere. The script therefore downloads to `privy.new.exe` while the

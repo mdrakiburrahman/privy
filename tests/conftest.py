@@ -8,8 +8,10 @@ import threading
 from collections.abc import Iterator
 
 import pytest
+from screen_fakes import SyntheticDesktop
 
 from privy import RelayClient, RelayServer, create_sas_token
+from privy.screen import ScreenManager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -52,7 +54,12 @@ def relay_creds() -> dict[str, str]:
 
 
 @pytest.fixture(scope="session")
-def relay_server(relay_creds: dict[str, str]) -> Iterator[RelayServer]:
+def screen_desktop() -> SyntheticDesktop:
+    return SyntheticDesktop()
+
+
+@pytest.fixture(scope="session")
+def relay_server(relay_creds: dict[str, str], screen_desktop: SyntheticDesktop) -> Iterator[RelayServer]:
     def listener_token() -> str:
         return create_sas_token(
             relay_creds["namespace"],
@@ -66,6 +73,7 @@ def relay_server(relay_creds: dict[str, str]) -> Iterator[RelayServer]:
         namespace=relay_creds["namespace"],
         path=relay_creds["path"],
         token=listener_token,
+        screen_manager=ScreenManager(backend_factory=lambda: screen_desktop, banner_factory=None),
     )
     thread = threading.Thread(target=server.serve_forever, name="privy-server-test", daemon=True)
     thread.start()

@@ -273,6 +273,9 @@ def _reexec_server(relay: dict[str, Any], args: argparse.Namespace) -> None:
             argv.append("-" + ("v" * verbosity))
         environment = dict(os.environ)
         environment["PRIVY_ECHO_OUTPUT"] = "1" if _resolve_echo_output(args) else "0"
+        screen = _resolve_screen(args)
+        if screen is not None:
+            environment["PRIVY_SCREEN"] = "1" if screen else "0"
         for name in _SERVER_SECRET_ENV_VARS:
             environment.pop(name, None)
         os.execve(executable, argv, environment)
@@ -492,6 +495,13 @@ Listener output logging:
   contain secrets) lands in the listener's log; pass --no-echo-output or set PRIVY_ECHO_OUTPUT=0
   for shared logs.
 
+Screen Control:
+  On Windows, privy server shares this machine's displays with hubs that hold a Send key for its
+  Hybrid Connection: live view, mouse, keyboard, and clipboard, like a remote desktop. It is ON by
+  default when the listener runs in an interactive desktop session (never in session 0 or on
+  Linux); a banner with a Stop button shows while anyone is connected. Pass --no-screen or set
+  PRIVY_SCREEN=0 to turn it off. Open it from the hub's Screen Control page.
+
 Credential behavior:
   Every Relay command accepts either PRIVY_RELAY_TOKEN/--token, or the
   PRIVY_RELAY_KEYRULE + PRIVY_RELAY_KEY pair. Injected tokens are checked for
@@ -557,6 +567,23 @@ Examples:
         dest="echo_output",
         action="store_false",
         help="do not log remote command output on the listener (use for shared or sensitive logs)",
+    )
+    screen = server.add_mutually_exclusive_group()
+    screen.add_argument(
+        "--screen",
+        dest="screen",
+        action="store_true",
+        default=None,
+        help=(
+            "share this machine's displays, mouse, keyboard, and clipboard with hubs (Screen Control; "
+            "default on Windows in an interactive desktop session; env: PRIVY_SCREEN=0 disables)"
+        ),
+    )
+    screen.add_argument(
+        "--no-screen",
+        dest="screen",
+        action="store_false",
+        help="do not accept Screen Control connections on this listener",
     )
     server.add_argument(
         "--credential-fd",
@@ -880,9 +907,25 @@ def _resolve_echo_output(args: argparse.Namespace) -> bool:
     raise CliError(f"invalid PRIVY_ECHO_OUTPUT: {raw!r} (use 1 or 0)")
 
 
+def _resolve_screen(args: argparse.Namespace) -> bool | None:
+    """--screen/--no-screen win over PRIVY_SCREEN; ``None`` means on where the desktop allows it."""
+    explicit = getattr(args, "screen", None)
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get("PRIVY_SCREEN", "").strip().lower()
+    if raw == "":
+        return None
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise CliError(f"invalid PRIVY_SCREEN: {raw!r} (use 1 or 0)")
+
+
 def _cmd_server(args: argparse.Namespace) -> int:
     _guard_packaged_server(args)
     echo_output = _resolve_echo_output(args)
+    screen = _resolve_screen(args)
     if args._credential_fd is None:
         relay = _resolve_relay(args)
         if _server_reexec_required():
@@ -901,6 +944,7 @@ def _cmd_server(args: argparse.Namespace) -> int:
         recv_timeout_s=recv_timeout_s,
         proxy_target=proxy_target,
         echo_output=echo_output,
+        screen=screen,
     )
     try:
         server.serve_forever()
