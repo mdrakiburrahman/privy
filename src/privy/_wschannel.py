@@ -31,6 +31,8 @@ Message = Union[str, bytes]
 READ_SLICE_S = 0.02
 #: Sends block (with this timeout) so that a frame is never left half-written.
 SEND_TIMEOUT_S = 30.0
+#: How long a closing channel waits for the peer to answer its close frame.
+CLOSE_REPLY_S = 2.0
 DEFAULT_MAX_INBOX_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_OUTBOX_BYTES = 64 * 1024 * 1024
 
@@ -180,7 +182,8 @@ class WebSocketChannel:
                 try:
                     self._ws.send_close(websocket.STATUS_NORMAL, b"")
                 except Exception:  # noqa: BLE001 - the peer may already be gone
-                    pass
+                    return closing
+                self._await_close_reply(sock)
                 return closing
             pending = getattr(sock, "pending", None)
             if not (pending is not None and pending()):
@@ -197,6 +200,17 @@ class WebSocketChannel:
             ended = self._handle(sock, frame)
             if ended is not None:
                 return ended
+
+    def _await_close_reply(self, sock: Any) -> None:
+        """Read until the peer answers our close frame (briefly), so both sides see a clean close."""
+        deadline = time.monotonic() + CLOSE_REPLY_S
+        while (remaining := deadline - time.monotonic()) > 0:
+            sock.settimeout(remaining)
+            try:
+                if self._ws.recv_frame().opcode == websocket.ABNF.OPCODE_CLOSE:
+                    return
+            except Exception:  # noqa: BLE001 - a timeout or a vanished peer ends the wait
+                return
 
     def _flush(self, sock: Any) -> None:
         while True:
