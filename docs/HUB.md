@@ -284,13 +284,31 @@ machine, optionally **View only**, and select **Connect**.
 - **Displays.** The picker lists each display with its size and position, primary first, plus **All
   displays**. Switching is immediate. Clicks land on the pixel you aimed at across mixed DPI
   scaling, portrait displays, and displays left of or above the primary.
+- **Zoom.** **−** and **+** zoom from **Fit**, which shows the whole display, up to 400%. The level
+  between them is a percentage of actual size, where 100% shows one remote pixel per pixel of your
+  screen; select it to switch between Fit and actual size. As you zoom in, the page asks the
+  listener for a sharper picture, up to the display's full resolution. Clicks land on the remote
+  pixel under the pointer at every zoom level, on every display, and in **All displays**.
+- **Pan.** While you're zoomed in, arrows at the edges of the picture move the view: click one to
+  move most of a screen, or hold it to glide. An arrow hides when the view reaches its edge. The
+  minimap in the corner shows the whole display, or every display in **All displays**, with the
+  visible part outlined; click or drag on it to move there. **Minimap** in the toolbar, or × on the
+  map, hides and shows it. Arrows and the minimap never send input to the remote machine.
+- **Full screen.** **Full screen** fills your screen with the remote one and keeps the toolbar
+  pinned at the top. **Hover to hide** tucks the toolbar away until the pointer touches the top edge
+  of the screen, and **Pin toolbar** keeps it on screen again. **Exit full screen** is in the
+  toolbar.
+- **View only.** Zoom, pan, the minimap, and full screen all work in **View only**, where you can
+  also drag the picture to pan and use Ctrl+scroll to zoom. Controls that send input, such as
+  **Keys** and **Send clipboard**, are turned off.
 - **Mouse.** Move, left, right, middle, back, and forward buttons, double-click, drag, and vertical
   and horizontal wheel. The remote cursor is drawn over the picture.
 - **Keyboard.** Keys are sent by physical position (`KeyboardEvent.code` to a scan code), so
   shortcuts work whatever keyboard layout either machine uses. Text from input methods and virtual
-  keyboards is typed as Unicode, and Caps Lock and Num Lock follow your keyboard. **Fullscreen**
-  locks the keyboard so Win, Alt+Tab, and Esc reach the remote machine; outside full screen, the
-  **Keys** menu sends Win, Alt+Tab, Ctrl+Esc, Ctrl+Shift+Esc, and PrtScn.
+  keyboards is typed as Unicode, and Caps Lock and Num Lock follow your keyboard. **Full screen**
+  locks the keyboard so Win, Alt+Tab, and Esc reach the remote machine; hold Esc to leave full
+  screen. Outside full screen, the **Keys** menu sends Win, Alt+Tab, Ctrl+Esc, Ctrl+Shift+Esc, and
+  PrtScn.
 - **No stuck keys.** Held keys and buttons are released on the remote machine when the screen loses
   focus, the tab is hidden, **View only** is turned on, or the session ends for any reason.
 - **Clipboard.** **Send clipboard** and **Get clipboard** copy text either way, Ctrl+V pastes your
@@ -301,8 +319,8 @@ machine, optionally **View only**, and select **Connect**.
   existing file is never replaced silently: choose **Keep both** or **Replace**. The hub deletes its
   staged copy once the upload succeeds.
 - **Quality.** **Auto** sends moving content quickly and sharpens it once the screen rests;
-  **Speed** and **Quality** fix the trade-off. **Fit** scales the picture to the page; **1:1** shows
-  remote pixels. The bar shows frames per second, KB/s, the Relay round trip, and input latency.
+  **Speed** and **Quality** fix the trade-off. The toolbar shows frames per second, KB/s, the Relay
+  round trip, and input latency.
 
 The person at the remote machine sees a banner at the top of the primary display that names who is
 viewing or controlling the screen. Its **Stop** button ends every session at once. The banner is
@@ -351,6 +369,10 @@ landing on the wrong display. Everything else is a JSON message: `input`, `ack`,
 `refresh`, `clipboard`, `clipboard_get`, `pause`, `resume`, `presence`, `ping`, and `close` from the
 viewer; `geometry`, `displays`, `cursor`, `clipboard`, `state`, `notice`, `pong`, `heartbeat`,
 `error`, and `closed` from the listener.
+
+Zoom, pan, the minimap, and full screen are drawn by the page. The page only uses `settings`
+`max_width` and `max_height` to ask for a picture as sharp as the zoom needs, up to the display's
+full resolution, so they work with every protocol version 1 listener.
 
 The listener captures one display (or all of them) with GDI as a per-monitor DPI-aware thread, finds
 changed rows with `memcmp`, re-renders only the changed tiles (pixel-identical to scaling the whole

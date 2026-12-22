@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from pathlib import Path
@@ -11,18 +12,21 @@ from hub_fakes import FakeListener, Hub
 from screen_fakes import LEFT, PRIMARY, SyntheticDesktop, presses
 
 from privy.hub.app import HubHTTPServer
-from privy.screen import ScreenManager, virtual_bounds
+from privy.screen import Monitor, ScreenManager, virtual_bounds
 from privy.transfer import TransferResult
 
 browser_api = pytest.importorskip("playwright.sync_api", reason="optional browser checks require playwright")
 BOX = "dev/box1_windows"
 PAGE = "http://127.0.0.1:7750/ui/screen?target=dev%2Fbox1_windows"
 PRIMARY_RGB, LEFT_RGB = (160, 90, 40), (40, 70, 150)
+# Larger than the page, so Fit shows them below 100% and zooming in needs sharper frames.
+WIDE = Monitor(0, 0, 1600, 900, primary=True, name="SYNTHETIC1")
+TALL = Monitor(-900, 60, 900, 1600, name="SYNTHETIC2")
 
 
-@pytest.fixture
-def screen_browser(tmp_path):
-    desktop = SyntheticDesktop()
+@contextlib.contextmanager
+def workspace(tmp_path, displays=None, viewport=(1500, 1100)):
+    desktop = SyntheticDesktop(displays)
     manager = ScreenManager(backend_factory=lambda: desktop, banner_factory=None)
     received: list[tuple[bytes, str]] = []
 
@@ -50,7 +54,8 @@ def screen_browser(tmp_path):
         with browser_api.sync_playwright() as playwright:
             browser = playwright.chromium.launch()
             context = browser.new_context(
-                viewport={"width": 1500, "height": 1100}, permissions=["clipboard-read", "clipboard-write"]
+                viewport={"width": viewport[0], "height": viewport[1]},
+                permissions=["clipboard-read", "clipboard-write"],
             )
             page = context.new_page()
             errors: list[str] = []
@@ -66,6 +71,18 @@ def screen_browser(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def screen_browser(tmp_path):
+    with workspace(tmp_path) as parts:
+        yield parts
+
+
+@pytest.fixture
+def zoom_browser(tmp_path):
+    with workspace(tmp_path, [WIDE, TALL], viewport=(1500, 950)) as parts:
+        yield parts
 
 
 def state(page) -> dict[str, str]:
@@ -230,4 +247,207 @@ def test_clipboard_flows_both_ways_and_dropped_files_reach_the_upload_job(screen
         "Saved to C:\\Users\\tester\\Downloads\\notes.txt", timeout=15000
     )
     assert received == [(b"hello from a drop", "C:\\Users\\tester\\Downloads\\notes.txt")]
+    assert not errors
+
+
+def view_state(page) -> dict:
+    return page.locator("#screen-viewport").evaluate(
+        """viewport => ({
+          left: viewport.scrollLeft, top: viewport.scrollTop,
+          maxLeft: viewport.scrollWidth - viewport.clientWidth, maxTop: viewport.scrollHeight - viewport.clientHeight,
+          width: viewport.clientWidth, arrows: [...document.querySelectorAll(".screen-pan")]
+            .filter(button => !button.hidden).map(button => button.dataset.pan).sort()
+        })"""
+    )
+
+
+def wait_view(page, condition: str) -> dict:
+    page.wait_for_function(
+        f"""() => {{
+          const v = document.querySelector("#screen-viewport");
+          const left = v.scrollLeft, top = v.scrollTop;
+          const maxLeft = v.scrollWidth - v.clientWidth, maxTop = v.scrollHeight - v.clientHeight;
+          return {condition};
+        }}"""
+    )
+    page.wait_for_timeout(120)
+    return view_state(page)
+
+
+def zoom_to(page, label: str) -> None:
+    page.click("#screen-zoom-level" if label == "100%" else "#screen-zoom-in")
+    browser_api.expect(page.locator("#screen-zoom-level")).to_have_text(label)
+
+
+def remote_point(page, rect, fx: float, fy: float) -> tuple[int, int]:
+    """The remote pixel shown at a fraction of the visible view."""
+    x, y = page.locator("#screen-canvas").evaluate(
+        """(canvas, [fx, fy]) => {
+          const box = canvas.getBoundingClientRect(), port = document.querySelector("#screen-viewport").getBoundingClientRect();
+          return [Math.floor((port.left + fx * port.width - box.left) * canvas.width / box.width),
+                  Math.floor((port.top + fy * port.height - box.top) * canvas.height / box.height)];
+        }""",
+        [fx, fy],
+    )
+    return rect.left + x, rect.top + y
+
+
+def click_remote(page, desktop, rect, point) -> None:
+    """Click the middle of one remote pixel through the zoomed, panned view and check exactly where it landed."""
+    assert page.locator("#screen-canvas").evaluate("canvas => [canvas.width, canvas.height]") == [
+        rect.width,
+        rect.height,
+    ]
+    x, y, visible = page.locator("#screen-canvas").evaluate(
+        """(canvas, [x, y]) => {
+          const box = canvas.getBoundingClientRect(), port = document.querySelector("#screen-viewport").getBoundingClientRect();
+          const px = box.left + (x + 0.5) * box.width / canvas.width, py = box.top + (y + 0.5) * box.height / canvas.height;
+          return [px, py, px >= port.left && px < port.right && py >= port.top && py < port.bottom];
+        }""",
+        [point[0] - rect.left, point[1] - rect.top],
+    )
+    assert visible, point
+    count = len(presses(desktop.events))
+    page.mouse.click(x, y)
+    events = desktop.wait_for(
+        lambda events: len(presses(events)) > count and events[-1][:3] == ("button", "left", False)
+    )
+    assert presses(events)[-1] == ("left", point)
+
+
+def test_zoom_streams_sharper_frames_and_clicks_stay_exact_after_arrow_and_minimap_pans(zoom_browser):
+    page, desktop, _, _, errors = zoom_browser
+    connect(page)
+    assert state(page)["zoom"] == "fit"
+    assert page.locator("#screen-canvas").evaluate("canvas => canvas.width") < WIDE.width
+    assert page.locator("#screen-zoom-out").is_disabled() and page.locator("#screen-minimap").is_hidden()
+
+    zoom_to(page, "100%")
+    page.wait_for_function(
+        "width => document.querySelector('#screen-canvas').width === width", arg=WIDE.width
+    )
+    browser_api.expect(page.locator("#screen-minimap")).to_be_visible()
+
+    frame = page.locator("#screen-minimap-canvas").bounding_box()
+    before = len(desktop.events)
+    page.mouse.click(frame["x"] + 1, frame["y"] + 1)
+    view = wait_view(page, "left === 0 && top === 0")
+    assert view["arrows"] == ["down", "right"] and len(desktop.events) == before
+    click_remote(page, desktop, WIDE, remote_point(page, WIDE, 0.01, 0.01))
+
+    epoch = state(page)["epoch"]
+    zoom_to(page, "150%")
+    zoom_to(page, "200%")
+    assert state(page)["epoch"] == epoch, "zooming past 100% must not ask for a new stream"
+    start = view_state(page)
+    before = len(desktop.events)
+    page.click(".screen-pan[data-pan='right']")
+    view = wait_view(page, f"Math.abs(left - {start['left'] + 0.45 * start['width']}) < 2")
+    assert "left" in view["arrows"] and "right" in view["arrows"]
+    box = page.locator(".screen-pan[data-pan='right']").bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    view = wait_view(page, "left >= maxLeft - 0.5")
+    page.mouse.up()
+    assert "right" not in view["arrows"] and len(desktop.events) == before
+    edge = remote_point(page, WIDE, 0.999, 0.5)
+    assert edge[0] >= WIDE.width - 2
+    click_remote(page, desktop, WIDE, edge)
+
+    view_box = page.locator("#screen-minimap-view").bounding_box()
+    before = len(desktop.events)
+    page.mouse.move(view_box["x"] + view_box["width"] / 2, view_box["y"] + view_box["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(view_box["x"] - 400, view_box["y"] + 400, steps=6)
+    page.mouse.up()
+    view = wait_view(page, "left === 0 && top >= maxTop - 0.5")
+    assert view["arrows"] == ["right", "up"] and len(desktop.events) == before
+    corner = remote_point(page, WIDE, 0.001, 0.999)
+    assert corner[0] <= 1 and corner[1] >= WIDE.height - 2
+    click_remote(page, desktop, WIDE, corner)
+    assert not errors
+
+
+def test_zoom_follows_display_switches_with_exact_clicks_on_negative_offsets_and_all_displays(zoom_browser):
+    page, desktop, _, _, errors = zoom_browser
+    connect(page)
+    zoom_to(page, "100%")
+    page.wait_for_function(
+        "width => document.querySelector('#screen-canvas').width === width", arg=WIDE.width
+    )
+
+    select(page, "2")
+    page.wait_for_function(
+        "width => document.querySelector('#screen-canvas').width === width", arg=TALL.width
+    )
+    browser_api.expect(page.locator("#screen-zoom-level")).to_have_text("100%")
+    frame = page.locator("#screen-minimap-canvas").bounding_box()
+    page.mouse.click(frame["x"] + frame["width"] / 2, frame["y"] + frame["height"] - 1)
+    wait_view(page, "top >= maxTop - 0.5")
+    click_remote(page, desktop, TALL, remote_point(page, TALL, 0.5, 0.97))
+
+    everything = virtual_bounds([WIDE, TALL])
+    select(page, "0")
+    page.wait_for_function(
+        "width => document.querySelector('#screen-canvas').width === width", arg=everything.width
+    )
+    frame = page.locator("#screen-minimap-canvas").bounding_box()
+    page.mouse.click(frame["x"] + 1, frame["y"] + frame["height"] / 2)
+    wait_view(page, "left === 0")
+    left_edge = remote_point(page, everything, 0.002, 0.5)
+    assert left_edge[0] <= TALL.left + 3
+    click_remote(page, desktop, everything, left_edge)
+    page.mouse.click(frame["x"] + frame["width"] - 1, frame["y"] + 1)
+    wait_view(page, "left >= maxLeft - 0.5 && top === 0")
+    click_remote(page, desktop, everything, remote_point(page, everything, 0.99, 0.02))
+    assert not errors
+
+
+def test_full_screen_toolbar_stays_pinned_until_hover_to_hide_and_exits_from_the_bar_in_view_only(
+    zoom_browser,
+):
+    page, desktop, _, _, errors = zoom_browser
+    page.goto(PAGE + "&view_only=1")
+    wait_frames(page, 1)
+    for control in ("#screen-zoom-in", "#screen-zoom-level", "#screen-minimap-toggle", "#screen-fullscreen"):
+        assert page.locator(control).is_enabled(), control
+    assert (
+        page.locator("[data-keys=win]").is_disabled() and page.locator("#screen-clipboard-send").is_disabled()
+    )
+
+    page.click("#screen-fullscreen")
+    page.wait_for_function("() => document.fullscreenElement?.id === 'screen-panel'")
+    bar = page.locator("#screen-bar")
+    assert bar.bounding_box()["y"] == 0
+    browser_api.expect(page.locator("#screen-fullscreen")).to_have_text("Exit full screen")
+    browser_api.expect(page.locator("#screen-autohide")).to_have_text("Hover to hide")
+
+    zoom_to(page, "100%")
+    page.mouse.move(750, 475)
+    page.keyboard.down("Control")
+    page.mouse.wheel(0, -120)
+    page.keyboard.up("Control")
+    browser_api.expect(page.locator("#screen-zoom-level")).to_have_text("150%")
+    page.wait_for_timeout(150)
+    start = view_state(page)
+    assert start["maxLeft"] > 300 and start["maxTop"] > 150
+    page.mouse.move(700, 500)
+    page.mouse.down()
+    page.mouse.move(560, 430, steps=5)
+    page.mouse.up()
+    dragged = view_state(page)
+    assert (round(dragged["left"] - start["left"]), round(dragged["top"] - start["top"])) == (140, 70)
+
+    page.click("#screen-autohide")
+    browser_api.expect(page.locator("#screen-autohide")).to_have_text("Pin toolbar")
+    page.mouse.move(700, 600)
+    page.wait_for_function("() => document.querySelector('#screen-bar').getBoundingClientRect().bottom <= 0")
+    browser_api.expect(page.locator("#screen-bar-handle")).to_be_visible()
+    page.mouse.move(900, 1)
+    page.wait_for_function("() => document.querySelector('#screen-bar').getBoundingClientRect().top === 0")
+    page.click("#screen-fullscreen")
+    page.wait_for_function("() => !document.fullscreenElement")
+    browser_api.expect(page.locator("#screen-fullscreen")).to_have_text("Full screen")
+    assert page.locator("#screen-autohide").is_hidden()
+    assert not [event for event in desktop.events if event[0] in ("button", "key", "wheel")]
     assert not errors
