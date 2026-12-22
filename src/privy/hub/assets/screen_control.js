@@ -6,7 +6,7 @@
   const canvas = $("screen-canvas"), stage = $("screen-stage"), keyboard = $("screen-keyboard");
   const panel = $("screen-panel"), bar = $("screen-bar"), viewport = $("screen-viewport"), content = $("screen-content");
   const pointer = $("screen-cursor"), minimap = $("screen-minimap"), minimapCanvas = $("screen-minimap-canvas");
-  const minimapView = $("screen-minimap-view"), hud = $("screen-zoom-hud");
+  const minimapView = $("screen-minimap-view"), minimapCursor = $("screen-minimap-cursor"), hud = $("screen-zoom-hud");
   const context = canvas.getContext("2d", {alpha: false, desynchronized: true});
   const minimapContext = minimapCanvas.getContext("2d", {alpha: false});
   const decoder = new TextDecoder();
@@ -752,6 +752,11 @@
     canvas.style.cursor = local && data?.visible ? data.shape || "default" : "";
     canvas.classList.toggle("grab", active(s) && !controlling() && view.zoom !== null && !panDrag);
     canvas.classList.toggle("grabbing", !!panDrag);
+    minimapCursor.hidden = minimap.hidden || !data?.visible;
+    if (!minimapCursor.hidden) {
+      minimapCursor.style.left = `${(data.x + 0.5) / canvas.width * 100}%`;
+      minimapCursor.style.top = `${(data.y + 0.5) / canvas.height * 100}%`;
+    }
     if (!s || !data || !data.visible || canvas.hidden || local) { pointer.hidden = true; return; }
     const box = canvas.getBoundingClientRect(), area = stage.getBoundingClientRect(), port = viewport.getBoundingClientRect();
     const x = box.left + (data.x + 0.5) * box.width / canvas.width, y = box.top + (data.y + 0.5) * box.height / canvas.height;

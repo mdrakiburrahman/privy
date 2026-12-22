@@ -133,7 +133,8 @@ autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1"></textar
 {pans}
 <div id="screen-minimap" class="screen-minimap" role="group" aria-label="Minimap" hidden>
 <div class="screen-minimap-frame"><canvas id="screen-minimap-canvas" width="1" height="1" aria-hidden="true"></canvas>
-<div id="screen-minimap-view" class="screen-minimap-view"></div></div>
+<div id="screen-minimap-view" class="screen-minimap-view"></div>
+<i id="screen-minimap-cursor" class="screen-minimap-cursor" title="Remote pointer" hidden></i></div>
 <button type="button" id="screen-minimap-hide" class="screen-minimap-hide" data-local aria-label="Hide minimap"
  title="Hide minimap">×</button></div>
 <div id="screen-zoom-hud" class="screen-zoom-hud" aria-hidden="true"></div>
@@ -227,6 +228,8 @@ opacity:.88;transition:opacity .15s}
 .screen-minimap-view{position:absolute;left:0;top:0;box-sizing:border-box;border:1.5px solid #8ef0c8;border-radius:3px;
 background:#8ef0c814;box-shadow:0 0 0 999px #0b141b80;cursor:grab}
 .screen-minimap.dragging,.screen-minimap.dragging .screen-minimap-view{cursor:grabbing}
+.screen-minimap-cursor{position:absolute;width:7px;height:7px;margin:-3.5px 0 0 -3.5px;border-radius:50%;background:#fff;
+box-shadow:0 0 0 1.5px #e5484d,0 0 6px #e5484d;pointer-events:none}
 .screen-minimap-hide{position:absolute;top:-21px;right:3px;width:20px;height:18px;padding:0;border:1px solid #ffffff4d;
 border-bottom:0;border-radius:7px 7px 0 0;background:#172630;color:#e6f3ee;font:600 12px/1 var(--sans);cursor:pointer;
 opacity:0;pointer-events:none;transition:opacity .15s}

@@ -292,8 +292,9 @@ machine, optionally **View only**, and select **Connect**.
 - **Pan.** While you're zoomed in, arrows at the edges of the picture move the view: click one to
   move most of a screen, or hold it to glide. An arrow hides when the view reaches its edge. The
   minimap in the corner shows the whole display, or every display in **All displays**, with the
-  visible part outlined; click or drag on it to move there. **Minimap** in the toolbar, or × on the
-  map, hides and shows it. Arrows and the minimap never send input to the remote machine.
+  visible part outlined and a dot where the remote pointer is; click or drag on it to move there.
+  **Minimap** in the toolbar, or × on the map, hides and shows it. Arrows and the minimap never send
+  input to the remote machine.
 - **Full screen.** **Full screen** fills your screen with the remote one and keeps the toolbar
   pinned at the top. **Hover to hide** tucks the toolbar away until the pointer touches the top edge
   of the screen, and **Pin toolbar** keeps it on screen again. **Exit full screen** is in the
