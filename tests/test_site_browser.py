@@ -557,6 +557,16 @@ def test_phone_touchpad_direct_touch_pinch_and_keyboard_on_a_pixel(site):
                 desktop, lambda events: sum(e[:3] == ("button", "right", True) for e in events) >= 2
             )
 
+            # Leaving full screen puts the page back where it was, with the remote screen in view.
+            await page.locator("#screen-fullscreen").scroll_into_view_if_needed()
+            scrolled = await page.evaluate("() => scrollY")
+            assert scrolled > 0
+            await page.tap("#screen-fullscreen")
+            await page.wait_for_function("() => !!document.fullscreenElement")
+            await page.tap("#screen-fullscreen")
+            await page.wait_for_function("() => !document.fullscreenElement")
+            await page.wait_for_function("top => scrollY === top", arg=scrolled, timeout=5000)
+
             await page.tap("#screen-soft-keyboard")
             await async_api.expect(page.locator("#screen-soft-keys")).to_be_visible()
             assert await page.evaluate("() => document.activeElement.id") == "screen-keyboard"

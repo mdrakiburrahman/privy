@@ -57,6 +57,7 @@
   let uploads = [], uploading = false, totalFrames = 0;
   let glide = null, hold = null, mapDrag = null, panDrag = null, viewFrame = 0, hudTimer = null, wheelZoom = 0;
   let minimapAt = 0, minimapTimer = null, revealed = false, revealTimer = null, hideTimer = null, hideDue = 0;
+  let pageScroll = null;
   let gesture = null, lastTap = null, softKeys = false, lastPointer = "mouse";
   const touches = new Map(), sticky = new Set();
 
@@ -936,6 +937,7 @@
     controls();
   }
   async function enterFullscreen() {
+    pageScroll = window.scrollY;
     const request = panel.requestFullscreen || panel.webkitRequestFullscreen;
     let entered = false;
     if (request && (document.fullscreenEnabled || document.webkitFullscreenEnabled)) {
@@ -980,6 +982,12 @@
   function chromeChanged() {
     const full = fullscreen();
     if (!full) navigator.keyboard?.unlock?.();
+    // Phones scroll the page to the top while the panel is full screen; put it back as it was.
+    if (!full && pageScroll !== null) {
+      const top = pageScroll;
+      pageScroll = null;
+      requestAnimationFrame(() => window.scrollTo(0, top));
+    }
     applyChrome();
     if (full && prefs.autohide) {
       reveal(true);
