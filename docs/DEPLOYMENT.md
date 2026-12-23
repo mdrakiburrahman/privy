@@ -58,7 +58,8 @@ Use two GitHub Environments, each with an environment secret named `BASE64_ENV`:
 - `gci` is available to same-repository PR branches. Its encoded environment contains only
   `PRIVY_RELAY_NAMESPACE`, `PRIVY_RELAY_PATH`, `PRIVY_RELAY_KEYRULE`, and `PRIVY_RELAY_KEY`.
 - `production` is restricted to `main`. Its encoded environment is the full deployment `.env`,
-  including `STORAGE_KEY` and optional storage destination overrides.
+  including `STORAGE_KEY`, `PRIVY_STATIC_SITE_STORAGE_NAME`, `PRIVY_STATIC_SITE_STORAGE_KEY`, and
+  optional storage destination overrides.
 
 Create the relay-only GCI secret from the local `.env`:
 
@@ -105,8 +106,10 @@ PR workflows can execute code with the relay E2E secret.
 
 `.github/workflows/gci.yml` runs two required jobs for PRs targeting `main`:
 
-1. `ci` runs `scripts/check_ci.sh`, builds the wheel and Linux executable with
-   `scripts/build_release.sh`, verifies them, and uploads them for review. It receives no secrets.
+1. `ci` runs `scripts/check_ci.sh`, runs the hub pages and the [Screen Control site](SITE.md) in
+   Chromium and WebKit with `scripts/check_hub_browser.sh`, builds the wheel and Linux executable
+   with `scripts/build_release.sh` and the site with `scripts/build_site.sh`, verifies them, and
+   uploads them for review. It receives no secrets.
 2. `windows-ci` builds and smoke-tests `privy.exe` on `windows-latest`, verifies that it is an
    x86_64 PE executable, and uploads it for the secret-backed test.
 3. `gci-linux` rejects fork-based PRs and runs `scripts/run_gci.sh` with the relay-only `gci`
@@ -134,6 +137,8 @@ review is required, and repository admins may bypass the rule.
 3. Verifies all expected artifact types before making an upload.
 4. Runs `scripts/publish_release.sh` with the `main`-restricted `production` environment's
    `BASE64_ENV`.
+5. Builds the Screen Control site and deploys it with `scripts/deploy_site.sh`, in a `deploy-site`
+   job that uses the same `production` environment. See [Screen Control site](#screen-control-site).
 
 It does not rerun Ruff, pytest, or E2E after merge. GCI is the test gate.
 
@@ -156,6 +161,24 @@ https://rakirahman.blob.core.windows.net/public/bins/privy-windows-x86_64.exe
 ```
 
 All uploads use overwrite semantics.
+
+## Screen Control site
+
+The [Screen Control site](SITE.md) is an Azure Storage static website. The `privyhub` account has
+static website hosting on, with `index.html` as the index document and `404.html` as the error
+document. `scripts/deploy_site.sh` reads `PRIVY_STATIC_SITE_STORAGE_NAME` and
+`PRIVY_STATIC_SITE_STORAGE_KEY` from `BASE64_ENV` (or `.env`) and passes the key to the Azure CLI
+through its environment, never on a command line. It:
+
+1. Uploads `dist/site` to the `$web` container with each file's content type. The content-hashed
+   script and stylesheet are cached for a year; everything else is served with `no-cache`.
+2. Uploads `index.html` last, so the page never names files that are not there yet, then removes
+   blobs that are no longer part of the site.
+3. Checks that `https://privyhub.z9.web.core.windows.net/` serves the new commit in `version.json`
+   and in `index.html`, and fails otherwise. `PRIVY_STATIC_SITE_URL` overrides that address.
+
+Deployments run only from `main`, through `production`, and share one concurrency group so two never
+overlap.
 
 ## Manual upload
 

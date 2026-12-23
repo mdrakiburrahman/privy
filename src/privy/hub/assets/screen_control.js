@@ -10,6 +10,13 @@
   const context = canvas.getContext("2d", {alpha: false, desynchronized: true});
   const minimapContext = minimapCanvas.getContext("2d", {alpha: false});
   const decoder = new TextDecoder();
+  // The hub page reaches listeners through the hub's /v1/screens routes; the static site connects
+  // straight to Azure Relay with screen_relay.js.
+  const relay = root.dataset.transport === "relay";
+  // Touch controls appear wherever a touch screen exists; hints favour touch only when it is the
+  // primary pointer (a phone, not a touch laptop).
+  const coarse = () => !!window.matchMedia?.("(pointer: coarse)").matches;
+  const touchCapable = navigator.maxTouchPoints > 0 || coarse();
   const BUTTONS = ["left", "middle", "right", "x1", "x2"];
   const KEY_SEQUENCES = {
     "win": [["MetaLeft", true], ["MetaLeft", false]],
@@ -19,11 +26,17 @@
       ["ShiftLeft", false], ["ControlLeft", false]],
     "print-screen": [["PrintScreen", true], ["PrintScreen", false]]
   };
+  // Software keyboards often report an empty KeyboardEvent.code; these keys are still sent by position.
+  const NAMED_KEYS = new Set(["Backspace", "Tab", "Enter", "Escape", "Delete", "Insert", "Home", "End", "PageUp",
+    "PageDown", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
+    ...Array.from({length: 12}, (_, index) => `F${index + 1}`)]);
+  const CHAR_CODES = {" ": "Space", "-": "Minus", "=": "Equal", "[": "BracketLeft", "]": "BracketRight",
+    "\\": "Backslash", ";": "Semicolon", "'": "Quote", ",": "Comma", ".": "Period", "/": "Slash", "`": "Backquote"};
   const ENDINGS = {
     stopped_locally: "The person at the remote machine stopped the session.",
     idle: "The session ended after 60 minutes without a visible viewer.",
     viewer_gone: "The session ended because this page stopped receiving it.",
-    viewer_lost: "The listener stopped hearing from this hub.",
+    viewer_lost: relay ? "The listener stopped hearing from this page." : "The listener stopped hearing from this hub.",
     listener_shutdown: "The listener shut down.",
     hub_shutdown: "The hub shut down.",
     capture_failed: "Screen capture failed on the remote machine.",
@@ -34,13 +47,18 @@
   const MAX_ZOOM = 4;
   const PAN = {left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1]};
   const owner = randomToken();
-  const prefs = {display: null, minimap: stored("minimap", true), autohide: stored("autohide", false)};
+  const prefs = {
+    display: null, minimap: stored("minimap", true), autohide: stored("autohide", false), direct: stored("direct", false)
+  };
   const view = {zoom: null};
-  let targets = JSON.parse($("screen-data").dataset.targets);
+  let targets = relay ? [] : JSON.parse($("screen-data").dataset.targets);
+  let transport = null;
   let session = null, leaving = false, refreshing = false, toastTimer = null, resizeTimer = null, streamTimer = null;
   let uploads = [], uploading = false, totalFrames = 0;
   let glide = null, hold = null, mapDrag = null, panDrag = null, viewFrame = 0, hudTimer = null, wheelZoom = 0;
   let minimapAt = 0, minimapTimer = null, revealed = false, revealTimer = null, hideTimer = null, hideDue = 0;
+  let gesture = null, lastTap = null, softKeys = false, lastPointer = "mouse";
+  const touches = new Map(), sticky = new Set();
 
   function randomToken() {
     const bytes = new Uint8Array(24);
@@ -62,7 +80,9 @@
   const clampWheel = value => Math.max(-6000, Math.min(6000, value));
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
   const ratio = () => window.devicePixelRatio || 1;
-  const fullscreen = () => document.fullscreenElement === panel;
+  const fullscreenElement = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+  // iPhone Safari has no element full screen, so the panel fills the window instead.
+  const fullscreen = () => fullscreenElement() === panel || panel.classList.contains("maximized");
   const reducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
   function message(text = "") {
@@ -89,19 +109,44 @@
   const viewOnly = () => $("screen-view-only").checked;
   const controlling = () => active(session) && !viewOnly();
 
+  function enable(id, on) {
+    const node = $(id);
+    if (node) node.disabled = !on;
+  }
   function controls() {
     const s = session, live = active(s);
-    $("screen-connect").disabled = !!s || !$("screen-target").value;
-    $("screen-disconnect").disabled = !s;
-    $("screen-target").disabled = !!s;
-    $("screen-display").disabled = !live;
-    for (const id of ["screen-redraw", "screen-clipboard-get", "screen-upload", "screen-minimap-toggle"]) $(id).disabled = !live;
-    $("screen-fullscreen").disabled = !live && !fullscreen();
-    $("screen-clipboard-send").disabled = !live || viewOnly();
-    for (const button of root.querySelectorAll("[data-keys]")) button.disabled = !controlling();
+    enable("screen-connect", !s && transport.ready());
+    enable("screen-disconnect", !!s);
+    for (const id of transport.locked) enable(id, !s);
+    enable("screen-display", live);
+    for (const id of ["screen-redraw", "screen-clipboard-get", "screen-upload", "screen-minimap-toggle"]) enable(id, live);
+    enable("screen-fullscreen", live || fullscreen());
+    enable("screen-clipboard-send", live && !viewOnly());
+    enable("screen-soft-keyboard", controlling());
+    for (const button of root.querySelectorAll("[data-keys], [data-key], [data-mod]")) button.disabled = !controlling();
+    const touchMode = $("screen-touch-mode");
+    if (touchMode) {
+      touchMode.hidden = !touchCapable;
+      touchMode.setAttribute("aria-pressed", String(prefs.direct));
+      touchMode.querySelector("span").textContent = prefs.direct ? "Direct touch" : "Touchpad";
+      touchMode.title = prefs.direct
+        ? "Touches click where your finger is. Select to use the screen like a touchpad."
+        : "Drag to move the pointer and tap to click, like a touchpad. Select to click where you touch.";
+    }
+    if ($("screen-soft-keyboard")) {
+      $("screen-soft-keyboard").hidden = !touchCapable;
+      $("screen-soft-keyboard").setAttribute("aria-pressed", String(softKeys));
+    }
+    if (!controlling() && softKeys) showSoftKeys(false);
     $("screen-focus").textContent = viewOnly()
-      ? "View only: nothing reaches the remote machine. Ctrl+scroll zooms; drag the picture to pan."
-      : "Click the screen to send mouse and keyboard input. Zoom with − and +; drag the minimap or use the arrows to pan.";
+      ? coarse()
+        ? "View only: nothing reaches the remote machine. Pinch to zoom; drag to pan."
+        : "View only: nothing reaches the remote machine. Ctrl+scroll zooms; drag the picture to pan."
+      : coarse()
+        ? (prefs.direct
+          ? "Tap to click where you touch, hold to right-click, drag with two fingers to scroll, pinch to zoom."
+          : "Drag to move the pointer, tap to click, tap with two fingers to right-click, drag with two to scroll.")
+        : "Click the screen to send mouse and keyboard input. Zoom with − and +; drag the minimap or use the arrows to pan.";
     refreshZoomControls();
   }
   function setState(state, text) {
@@ -154,7 +199,8 @@
     }
   }
 
-  // ---- requests ------------------------------------------------------------------------------
+  // ---- hub transport -------------------------------------------------------------------------
+  // The hub keeps the Relay connection; the page uses same-origin /v1/screens routes.
   async function post(path, body) {
     const response = await fetch(path, {
       method: "POST", headers: {"Content-Type": "application/json", "X-Privy-UI": "1"},
@@ -170,7 +216,28 @@
     }
     return result;
   }
-  const fatal = error => [403, 404, 410].includes(error.status);
+  const fatal = error => error.fatal === true || [403, 404, 410].includes(error.status);
+  const hubTransport = {
+    locked: ["screen-target"],
+    ready: () => !!$("screen-target").value,
+    target() {
+      const target = targets.find(item => item.id === $("screen-target").value);
+      return target ? {id: target.id, label: target.label, host: target.host} : null;
+    },
+    open: (s, settings) => post("/v1/screens", {request_id: s.id, target: s.target, ...settings}),
+    start: s => void stream(s),
+    input: (s, body) => post(`/v1/screens/${s.id}/input`, body),
+    control: (s, body) => post(`/v1/screens/${s.id}/control`, body),
+    close: s => post(`/v1/screens/${s.id}/close`, {}),
+    ended() {},
+    beacon(s) {
+      const url = `/v1/screens/${s.id}/close`;
+      const body = JSON.stringify({owner});
+      if (!navigator.sendBeacon(url, new Blob([body], {type: "application/json"}))) {
+        void fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body, keepalive: true});
+      }
+    }
+  };
 
   // Input and control requests share one ordered outbox, so a clipboard update always reaches
   // the remote machine before the Ctrl+V that pastes it.
@@ -201,7 +268,7 @@
       while (session === s && active(s) && (s.outbox.length || s.ack !== null)) {
         if (s.outbox.length && s.outbox[0].control) {
           const item = s.outbox.shift();
-          try { item.resolve(await post(`/v1/screens/${s.id}/control`, item.control)); }
+          try { item.resolve(await transport.control(s, item.control)); }
           catch (error) {
             item.reject(error);
             if (fatal(error)) { ended(s, error.message); return; }
@@ -213,7 +280,7 @@
         const body = {seq: ++s.seq, epoch: s.epoch, events};
         if (s.ack !== null) { body.ack = s.ack; s.ack = null; }
         if (events.some(event => event.t !== "move")) s.inputTimes.set(body.seq, performance.now());
-        try { await post(`/v1/screens/${s.id}/input`, body); }
+        try { await transport.input(s, body); }
         catch (error) {
           if (fatal(error)) { ended(s, error.message); return; }
           message(error.message);
@@ -318,27 +385,28 @@
     syncStream(true);
   }
   async function connect() {
-    const target = targets.find(item => item.id === $("screen-target").value);
-    if (!target || session) return;
+    if (session) return;
+    const target = transport.target();
+    if (!target) return;
     message();
     const s = {
-      id: randomToken(), target: target.id, label: target.label, phase: "connecting", outbox: [], seq: 0,
-      ack: null, pumping: false, epoch: 0, inbox: [], draining: false, pressed: new Set(), buttons: new Set(),
+      id: randomToken(), target: target.id, endpoint: target, label: target.label, phase: "connecting", outbox: [],
+      seq: 0, ack: null, pumping: false, epoch: 0, inbox: [], draining: false, pressed: new Set(), buttons: new Set(),
       locks: {caps: null, num: null}, frames: 0, bytes: 0, statsAt: performance.now(), inputTimes: new Map(),
       latencies: [], startedAt: performance.now(), paste: null, wheel: {x: 0, y: 0}, cursor: null,
-      pointerInside: false, displays: [], display: null
+      pointerInside: false, displays: [], display: null, pad: null
     };
     session = s;
     view.zoom = null;
     setState("connecting", "Connecting…");
     $("screen-session-label").textContent = `${target.label} · connecting`;
     try {
-      const result = await post("/v1/screens", {
-        request_id: s.id, target: target.id, display: prefs.display, view_only: viewOnly(),
-        quality: $("screen-quality").value, clipboard: true, ...initialSize()
+      const result = await transport.open(s, {
+        display: prefs.display, view_only: viewOnly(), quality: $("screen-quality").value, clipboard: true,
+        ...initialSize()
       });
       if (session !== s) {
-        void post(`/v1/screens/${s.id}/close`, {}).catch(() => {});
+        void Promise.resolve(transport.close(s)).catch(() => {});
         return;
       }
       s.phase = "live";
@@ -349,27 +417,61 @@
       applyGeometry(s, result);
       $("screen-session-label").textContent = `${target.label} · ${result.user || "user"}@${result.host || target.host}`;
       if (result.lease_warning) message(result.lease_warning.message || "This machine is leased by someone else.");
-      $("screen-panel").scrollIntoView({block: "start"});
+      panel.scrollIntoView({block: "start"});
       liveState();
-      void stream(s);
+      transport.start(s);
     } catch (error) {
       if (session === s) {
         session = null;
         setState("idle", "Ready");
         $("screen-session-label").textContent = "Your next session starts here";
       }
-      message(error.message);
+      if (!error.aborted) message(error.message);
     }
+  }
+  // What a transport that reconnects by itself (the Relay one) asks for when it opens a new
+  // listener session under the same page session.
+  function resumeSettings(s) {
+    const rect = remoteRect(s);
+    return {
+      display: s.display ?? prefs.display, view_only: viewOnly(), quality: $("screen-quality").value, clipboard: true,
+      ...(rect ? streamTarget(rect, Math.max(zoomLevel(rect), fitZoom(rect))) : initialSize())
+    };
+  }
+  function reconnecting(s) {
+    if (session !== s || s.phase === "closed") return;
+    s.phase = "reconnecting";
+    s.pressed.clear();
+    s.buttons.clear();
+    setState("reconnecting", "Reconnecting…");
+  }
+  function resumed(s, ready) {
+    if (session !== s || s.phase === "closed") return;
+    s.ack = null;
+    s.inbox = [];
+    s.inputTimes.clear();
+    s.cursor = null;
+    s.phase = "live";
+    applyGeometry(s, ready);
+    liveState();
+  }
+  function receive(s, kind, payload) {
+    if (session !== s || s.phase === "closed") return;
+    s.inbox.push([kind, payload]);
+    if (!s.draining) void drain(s);
   }
   function ended(s, text) {
     if (s.phase === "closed") return;
     s.phase = "closed";
     s.abort?.abort();
+    transport.ended(s);
     for (const item of s.outbox) item.reject?.(new Error("The session has ended."));
     s.outbox = [];
     if (session !== s) return;
     session = null;
     stopMotion();
+    endGesture();
+    showSoftKeys(false);
     panDrag = mapDrag = null;
     pointer.hidden = true;
     canvas.classList.remove("focused", "grab", "grabbing");
@@ -377,19 +479,19 @@
     setState("ended", "Disconnected");
     $("screen-session-label").textContent = `${s.label} · ended`;
     refreshView();
-    if (fullscreen()) void document.exitFullscreen().catch(() => {});
+    if (fullscreen()) exitFullscreen();
     if (text) message(text);
   }
   async function disconnect() {
     const s = session;
     if (!s) return;
     ended(s, "");
-    try { await post(`/v1/screens/${s.id}/close`, {}); } catch {}
+    try { await transport.close(s); } catch {}
     setState("idle", "Ready");
     $("screen-session-label").textContent = "Your next session starts here";
   }
 
-  // ---- stream --------------------------------------------------------------------------------
+  // ---- hub stream ----------------------------------------------------------------------------
   async function stream(s) {
     let failures = 0;
     while (session === s && s.phase !== "closed") {
@@ -452,7 +554,7 @@
         const [kind, payload] = s.inbox.shift();
         try {
           if (kind === 2) await render(s, payload);
-          else onMessage(s, JSON.parse(decoder.decode(payload)));
+          else onMessage(s, JSON.parse(typeof payload === "string" ? payload : decoder.decode(payload)));
         } catch (error) {
           console.warn("Screen Control message failed", error);
         }
@@ -519,7 +621,15 @@
         renderDisplays(s);
         break;
       case "cursor":
-        if (data.epoch === s.epoch) { s.cursor = data; placeCursor(); }
+        if (data.epoch !== s.epoch) break;
+        // While a finger drives the pointer, the page shows where it sent the pointer, not where
+        // the remote reported it a round trip ago.
+        if (gesture?.kind === "pad" && s.cursor) s.cursor = {...data, x: s.cursor.x, y: s.cursor.y};
+        else {
+          s.cursor = data;
+          if (!gesture) s.pad = null;
+        }
+        placeCursor();
         break;
       case "clipboard":
         void remoteClipboard(data.text);
@@ -588,10 +698,31 @@
       viewport.scrollTop = after.top + fy * after.height - (y - port.top);
       syncStream(true);
     }
+    showHud();
+    refreshView();
+  }
+  function showHud() {
     hud.textContent = view.zoom === null ? `Fit · ${percent(zoomLevel())}` : percent(view.zoom);
     hud.classList.add("show");
     clearTimeout(hudTimer);
     hudTimer = setTimeout(() => hud.classList.remove("show"), 900);
+  }
+  // A pinch keeps the remote point that was under the fingers when they landed under their
+  // midpoint as it moves, so zooming and panning happen together.
+  function pinchZoom(level, fx, fy, x, y) {
+    const rect = remoteRect();
+    if (!active(session) || !rect || canvas.hidden) return;
+    let next = Math.min(MAX_ZOOM, level);
+    if (next <= fitZoom(rect) * 1.001) next = null;
+    if (next !== view.zoom) {
+      view.zoom = next;
+      layout();
+      syncStream(false);
+    }
+    const port = viewport.getBoundingClientRect(), box = canvasBox();
+    viewport.scrollLeft = box.left + fx * box.width - (x - port.left);
+    viewport.scrollTop = box.top + fy * box.height - (y - port.top);
+    showHud();
     refreshView();
   }
   function stepZoom(direction, anchor) {
@@ -690,7 +821,9 @@
     if (completed && !h.moving) panStep(h.direction);
   }
   function minimapSize(rect) {
-    const wide = fullscreen() ? 260 : 210, tall = fullscreen() ? 190 : 150;
+    // On a phone the map takes at most a third of the view.
+    const wide = Math.min(fullscreen() ? 260 : 210, viewport.clientWidth * 0.34);
+    const tall = Math.min(fullscreen() ? 190 : 150, viewport.clientHeight * 0.3);
     const scale = Math.min(wide / rect.width, tall / rect.height);
     return {width: Math.max(48, Math.round(rect.width * scale)), height: Math.max(36, Math.round(rect.height * scale))};
   }
@@ -803,14 +936,56 @@
     controls();
   }
   async function enterFullscreen() {
-    try {
-      await panel.requestFullscreen({navigationUI: "hide"});
-    } catch (error) {
-      toast(error.message);
+    const request = panel.requestFullscreen || panel.webkitRequestFullscreen;
+    let entered = false;
+    if (request && (document.fullscreenEnabled || document.webkitFullscreenEnabled)) {
+      try {
+        await request.call(panel, {navigationUI: "hide"});
+        entered = true;
+      } catch {}
+    }
+    if (!entered) {
+      maximize(true);
       return;
     }
     try { await navigator.keyboard?.lock?.(); } catch {}
-    if (controlling()) focusKeyboard();
+    if (controlling() && lastPointer !== "touch") focusKeyboard();
+  }
+  function exitFullscreen() {
+    if (panel.classList.contains("maximized")) {
+      maximize(false);
+      return;
+    }
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (fullscreenElement() && exit) void Promise.resolve(exit.call(document)).catch(error => toast(error.message));
+  }
+  function maximize(on) {
+    panel.classList.toggle("maximized", on);
+    document.documentElement.classList.toggle("screen-maximized", on);
+    fitVisualViewport();
+    chromeChanged();
+  }
+  // With the software keyboard open, a maximized panel shrinks to the part of the window that
+  // is still visible, so the special keys stay above the keyboard.
+  function fitVisualViewport() {
+    const visual = window.visualViewport;
+    if (!panel.classList.contains("maximized") || !visual) {
+      panel.style.removeProperty("top");
+      panel.style.removeProperty("height");
+      return;
+    }
+    panel.style.top = `${Math.round(visual.offsetTop)}px`;
+    panel.style.height = `${Math.round(visual.height)}px`;
+  }
+  function chromeChanged() {
+    const full = fullscreen();
+    if (!full) navigator.keyboard?.unlock?.();
+    applyChrome();
+    if (full && prefs.autohide) {
+      reveal(true);
+      scheduleHide(1500);
+    }
+    requestResize();
   }
   function setAutohide(on) {
     prefs.autohide = on;
@@ -823,12 +998,13 @@
   }
 
   // ---- mouse ---------------------------------------------------------------------------------
-  function point(event) {
+  function pointAt(clientX, clientY) {
     const box = canvas.getBoundingClientRect();
-    const x = Math.floor((event.clientX - box.left) * canvas.width / box.width);
-    const y = Math.floor((event.clientY - box.top) * canvas.height / box.height);
+    const x = Math.floor((clientX - box.left) * canvas.width / box.width);
+    const y = Math.floor((clientY - box.top) * canvas.height / box.height);
     return {x: Math.max(0, Math.min(canvas.width - 1, x)), y: Math.max(0, Math.min(canvas.height - 1, y))};
   }
+  const point = event => pointAt(event.clientX, event.clientY);
   function focusKeyboard() {
     keyboard.focus({preventScroll: true});
     canvas.classList.add("focused");
@@ -843,7 +1019,7 @@
     send({t: down ? "down" : "up", b: button, ...point(event)});
   }
   canvas.addEventListener("pointerdown", event => {
-    if (!active(session)) return;
+    if (!active(session) || event.pointerType === "touch") return;
     event.preventDefault();
     if (!controlling()) {
       // View only: dragging the picture pans it.
@@ -859,12 +1035,13 @@
     pressButton(event, true);
   });
   canvas.addEventListener("pointerup", event => {
-    if (!active(session)) return;
+    if (!active(session) || event.pointerType === "touch") return;
     event.preventDefault();
     if (panDrag) { panDrag = null; placeCursor(); return; }
     if (controlling()) pressButton(event, false);
   });
   canvas.addEventListener("pointermove", event => {
+    if (event.pointerType === "touch") return;
     if (panDrag) {
       viewport.scrollLeft = panDrag.left - (event.clientX - panDrag.x);
       viewport.scrollTop = panDrag.top - (event.clientY - panDrag.y);
@@ -875,9 +1052,15 @@
     if (event.button > -1 && BUTTONS[event.button]) pressButton(event, (event.buttons & BUTTON_MASKS[event.button]) !== 0);
   });
   canvas.addEventListener("lostpointercapture", () => { if (panDrag) { panDrag = null; placeCursor(); } });
-  canvas.addEventListener("pointercancel", () => { if (active(session) && session.buttons.size) releaseRemote(); });
-  canvas.addEventListener("pointerenter", () => { if (session) { session.pointerInside = true; placeCursor(); } });
-  canvas.addEventListener("pointerleave", () => { if (session) { session.pointerInside = false; placeCursor(); } });
+  canvas.addEventListener("pointercancel", event => {
+    if (event.pointerType !== "touch" && active(session) && session.buttons.size) releaseRemote();
+  });
+  canvas.addEventListener("pointerenter", event => {
+    if (session && event.pointerType !== "touch") { session.pointerInside = true; placeCursor(); }
+  });
+  canvas.addEventListener("pointerleave", event => {
+    if (session && event.pointerType !== "touch") { session.pointerInside = false; placeCursor(); }
+  });
   for (const name of ["mousedown", "mouseup", "contextmenu", "auxclick", "dblclick", "dragstart", "selectstart"]) {
     canvas.addEventListener(name, event => { if (active(session)) event.preventDefault(); });
   }
@@ -904,6 +1087,263 @@
     wheel.y -= dy;
     send({t: "wheel", dx: clampWheel(dx), dy: clampWheel(dy), ...point(event)});
   }, {passive: false});
+
+  // ---- touch ---------------------------------------------------------------------------------
+  // Touchpad mode (the default) drives the remote pointer like a laptop touchpad: drag to move
+  // it, tap to click, tap and then touch again and drag to drag, tap with two fingers to
+  // right-click, and drag with two to scroll. Direct touch clicks where the finger is and
+  // right-clicks on a long press. Pinch zooms in both; in View only, touches only pan and zoom.
+  const TAP_MS = 260, TAP_SLOP = 9, DOUBLE_TAP_MS = 330, LONG_PRESS_MS = 550, PINCH_SLOP = 14, SCROLL_SLOP = 9;
+  const WHEEL_PER_PX = 2.4, FOLLOW_MARGIN = 0.12;
+  const fingers = () => [...touches.values()];
+  function midpoint() {
+    const [a, b] = fingers();
+    return {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y)};
+  }
+  function insideCanvas(x, y) {
+    const box = canvas.getBoundingClientRect(), port = viewport.getBoundingClientRect();
+    return x >= Math.max(box.left, port.left) && x < Math.min(box.right, port.right) &&
+      y >= Math.max(box.top, port.top) && y < Math.min(box.bottom, port.bottom);
+  }
+  function padPoint(s) {
+    if (!s.pad) {
+      const data = s.cursor;
+      if (data?.visible && data.epoch === s.epoch) {
+        s.pad = {fx: (data.x + 0.5) / canvas.width, fy: (data.y + 0.5) / canvas.height};
+      } else {
+        const box = canvas.getBoundingClientRect(), port = viewport.getBoundingClientRect();
+        s.pad = {
+          fx: clamp((port.left + port.width / 2 - box.left) / box.width, 0, 1),
+          fy: clamp((port.top + port.height / 2 - box.top) / box.height, 0, 1)
+        };
+      }
+    }
+    return {
+      x: clamp(Math.floor(s.pad.fx * canvas.width), 0, canvas.width - 1),
+      y: clamp(Math.floor(s.pad.fy * canvas.height), 0, canvas.height - 1)
+    };
+  }
+  function movePad(s, dx, dy, dt) {
+    padPoint(s);
+    // Slow strokes move the pointer as far as the finger moved; quick flicks travel further.
+    const speed = Math.hypot(dx, dy) / Math.max(1, dt), gain = 1 + Math.min(1.6, Math.max(0, speed - 0.25) * 1.4);
+    const box = canvas.getBoundingClientRect();
+    s.pad.fx = clamp(s.pad.fx + dx * gain / box.width, 0, 1);
+    s.pad.fy = clamp(s.pad.fy + dy * gain / box.height, 0, 1);
+    const p = padPoint(s);
+    send({t: "move", ...p});
+    s.cursor = {...(s.cursor || {shape: "default"}), x: p.x, y: p.y, visible: true, epoch: s.epoch};
+    followPointer(p);
+    placeCursor();
+  }
+  // While zoomed in, the view follows the pointer so it never leaves the screen.
+  function followPointer(p) {
+    if (view.zoom === null) return;
+    const box = canvas.getBoundingClientRect(), port = viewport.getBoundingClientRect();
+    const x = box.left + (p.x + 0.5) * box.width / canvas.width, y = box.top + (p.y + 0.5) * box.height / canvas.height;
+    const mx = port.width * FOLLOW_MARGIN, my = port.height * FOLLOW_MARGIN;
+    if (x < port.left + mx) viewport.scrollLeft -= port.left + mx - x;
+    else if (x > port.right - mx) viewport.scrollLeft += x - (port.right - mx);
+    if (y < port.top + my) viewport.scrollTop -= port.top + my - y;
+    else if (y > port.bottom - my) viewport.scrollTop += y - (port.bottom - my);
+  }
+  function clickAt(p, button = "left") {
+    send({t: "move", ...p});
+    send({t: "down", b: button, ...p});
+    send({t: "up", b: button, ...p});
+  }
+  function toggleZoomAt(x, y) {
+    if (view.zoom !== null) { setZoom(null, {x, y}); return; }
+    const fit = fitZoom();
+    setZoom(fit < 1 ? 1 : ZOOM_STEPS.find(step => step > fit * 1.001) ?? MAX_ZOOM, {x, y});
+  }
+  function beginOne(now) {
+    const finger = fingers()[0];
+    const tapped = lastTap && now - lastTap.at < DOUBLE_TAP_MS &&
+      Math.hypot(finger.x - lastTap.x, finger.y - lastTap.y) < 40;
+    if (!controlling()) {
+      gesture = {fingers: 1, kind: "pan", left: viewport.scrollLeft, top: viewport.scrollTop, moved: false, tapped};
+    } else if (prefs.direct) {
+      gesture = {
+        fingers: 1, kind: "direct", moved: false, pressed: false, inside: insideCanvas(finger.x, finger.y),
+        timer: setTimeout(longPress, LONG_PRESS_MS)
+      };
+    } else {
+      gesture = {fingers: 1, kind: "pad", moved: false, dragging: false, tapped};
+    }
+  }
+  function moveOne(finger, dx, dy, dt) {
+    const s = session, travel = Math.hypot(finger.x - finger.x0, finger.y - finger.y0);
+    if (gesture.kind === "pan") {
+      gesture.moved = gesture.moved || travel > TAP_SLOP;
+      viewport.scrollLeft = gesture.left - (finger.x - finger.x0);
+      viewport.scrollTop = gesture.top - (finger.y - finger.y0);
+      return;
+    }
+    if (!gesture.moved && travel <= TAP_SLOP) return;
+    if (gesture.kind === "pad") {
+      if (!gesture.moved) {
+        if (gesture.tapped) {
+          const p = padPoint(s);
+          send({t: "move", ...p});
+          send({t: "down", b: "left", ...p});
+          s.buttons.add("left");
+          gesture.dragging = true;
+        }
+        gesture.moved = true;
+        // The stroke counts from where the finger landed, not from where it left the tap slop.
+        movePad(s, finger.x - finger.x0, finger.y - finger.y0, performance.now() - finger.at);
+        return;
+      }
+      movePad(s, dx, dy, dt);
+      return;
+    }
+    if (gesture.kind !== "direct" || gesture.long) return;
+    clearTimeout(gesture.timer);
+    if (!gesture.moved && gesture.inside) {
+      const start = pointAt(finger.x0, finger.y0);
+      send({t: "move", ...start});
+      send({t: "down", b: "left", ...start});
+      s.buttons.add("left");
+      gesture.pressed = true;
+    }
+    gesture.moved = true;
+    if (gesture.pressed) send({t: "move", ...pointAt(finger.x, finger.y)});
+  }
+  function endOne(finger, now, cancelled) {
+    const s = session, tap = !cancelled && !gesture.moved && now - finger.at < TAP_MS;
+    const remember = () => { lastTap = {at: now, x: finger.x, y: finger.y}; };
+    if (gesture.kind === "pan") {
+      if (tap && gesture.tapped) { lastTap = null; toggleZoomAt(finger.x, finger.y); }
+      else if (tap) remember();
+      return;
+    }
+    if (gesture.kind === "pad") {
+      if (gesture.dragging) {
+        send({t: "up", b: "left", ...padPoint(s)});
+        s.buttons.delete("left");
+        lastTap = null;
+      } else if (tap) {
+        clickAt(padPoint(s));
+        remember();
+      } else {
+        lastTap = null;
+      }
+      return;
+    }
+    clearTimeout(gesture.timer);
+    if (gesture.pressed) {
+      send({t: "up", b: "left", ...pointAt(finger.x, finger.y)});
+      s.buttons.delete("left");
+    } else if (tap && gesture.inside && !gesture.long) {
+      clickAt(pointAt(finger.x, finger.y));
+    }
+  }
+  function longPress() {
+    if (gesture?.kind !== "direct" || gesture.moved || touches.size !== 1 || !controlling()) return;
+    gesture.long = true;
+    if (!gesture.inside) return;
+    const finger = fingers()[0];
+    clickAt(pointAt(finger.x, finger.y), "right");
+    navigator.vibrate?.(12);
+  }
+  // A second finger ends whatever the first one started, without leaving a button held.
+  function releaseOne() {
+    const s = session;
+    if (gesture?.fingers !== 1) return;
+    clearTimeout(gesture.timer);
+    if ((gesture.dragging || gesture.pressed) && s.buttons.has("left")) {
+      const finger = fingers()[0];
+      send({t: "up", b: "left", ...(gesture.kind === "pad" ? padPoint(s) : pointAt(finger.x, finger.y))});
+      s.buttons.delete("left");
+    }
+  }
+  function beginTwo(now) {
+    releaseOne();
+    const m = midpoint(), box = canvas.getBoundingClientRect();
+    gesture = {
+      fingers: 2, kind: null, at: now, d0: m.d, x0: m.x, y0: m.y, x: m.x, y: m.y, zoom0: zoomLevel(),
+      fx: clamp((m.x - box.left) / box.width, 0, 1), fy: clamp((m.y - box.top) / box.height, 0, 1), wheel: {x: 0, y: 0}
+    };
+  }
+  function moveTwo() {
+    const s = session, m = midpoint(), dx = m.x - gesture.x, dy = m.y - gesture.y;
+    gesture.x = m.x;
+    gesture.y = m.y;
+    if (!gesture.kind) {
+      if (Math.abs(m.d - gesture.d0) > PINCH_SLOP) gesture.kind = "pinch";
+      else if (Math.hypot(m.x - gesture.x0, m.y - gesture.y0) > SCROLL_SLOP) gesture.kind = controlling() ? "scroll" : "pinch";
+      else return;
+    }
+    if (gesture.kind === "pinch") {
+      pinchZoom(gesture.zoom0 * m.d / Math.max(1, gesture.d0), gesture.fx, gesture.fy, m.x, m.y);
+      return;
+    }
+    // The remote content follows the fingers, as it does when scrolling a phone.
+    const wheel = gesture.wheel;
+    wheel.x -= dx * WHEEL_PER_PX;
+    wheel.y -= dy * WHEEL_PER_PX;
+    const wx = Math.trunc(wheel.x), wy = Math.trunc(wheel.y);
+    if (!wx && !wy) return;
+    wheel.x -= wx;
+    wheel.y -= wy;
+    send({t: "wheel", dx: clampWheel(wx), dy: clampWheel(wy), ...(prefs.direct ? pointAt(m.x, m.y) : padPoint(s))});
+  }
+  function endTwo(now, cancelled) {
+    const s = session;
+    if (!gesture.kind && !cancelled && controlling() && now - gesture.at < TAP_MS * 1.6) {
+      clickAt(prefs.direct ? pointAt(gesture.x0, gesture.y0) : padPoint(s), "right");
+    }
+    if (gesture.kind === "pinch") syncStream(true);
+    gesture = {fingers: 0};
+    lastTap = null;
+  }
+  function endGesture() {
+    clearTimeout(gesture?.timer);
+    gesture = null;
+    lastTap = null;
+    touches.clear();
+  }
+  viewport.addEventListener("pointerdown", event => {
+    if (event.pointerType !== "touch" || !active(session) || canvas.hidden) return;
+    event.preventDefault();
+    try { viewport.setPointerCapture(event.pointerId); } catch {}
+    stopMotion();
+    const now = performance.now();
+    touches.set(event.pointerId, {x: event.clientX, y: event.clientY, x0: event.clientX, y0: event.clientY, at: now, last: now});
+    if (touches.size === 1) beginOne(now);
+    else if (touches.size === 2) beginTwo(now);
+  });
+  viewport.addEventListener("pointermove", event => {
+    const finger = touches.get(event.pointerId);
+    if (!finger) return;
+    event.preventDefault();
+    const now = performance.now(), dx = event.clientX - finger.x, dy = event.clientY - finger.y, dt = now - finger.last;
+    finger.x = event.clientX;
+    finger.y = event.clientY;
+    finger.last = now;
+    if (!gesture || !active(session)) return;
+    if (gesture.fingers === 2 && touches.size >= 2) moveTwo();
+    else if (gesture.fingers === 1) moveOne(finger, dx, dy, dt);
+  });
+  for (const name of ["pointerup", "pointercancel"]) {
+    viewport.addEventListener(name, event => {
+      const finger = touches.get(event.pointerId);
+      if (!finger) return;
+      touches.delete(event.pointerId);
+      if (gesture && active(session)) {
+        const now = performance.now(), cancelled = name === "pointercancel";
+        if (gesture.fingers === 2 && touches.size === 1) endTwo(now, cancelled);
+        else if (gesture.fingers === 1) endOne(finger, now, cancelled);
+      }
+      if (!touches.size) gesture = null;
+    });
+  }
+  // Stop the browser from scrolling or zooming the page under a gesture (iOS needs touch events).
+  for (const name of ["touchstart", "touchmove"]) {
+    viewport.addEventListener(name, event => { if (active(session)) event.preventDefault(); }, {passive: false});
+  }
+  viewport.addEventListener("gesturestart", event => event.preventDefault());
 
   // ---- keyboard ------------------------------------------------------------------------------
   const isPaste = event => ((event.ctrlKey || event.metaKey) && !event.altKey && event.code === "KeyV") ||
@@ -936,12 +1376,71 @@
     s.pressed.add(code);
     send({t: "key", code, down: true});
   }
+  // Keys and text from the on-screen keyboard and the special-keys row. Sticky modifiers from
+  // that row apply to the next key or character, then let go.
+  const SENTINEL = " ";
+  let composed = "";
+  function pressKey(code, modifiers = []) {
+    for (const modifier of modifiers) send({t: "key", code: modifier, down: true});
+    send({t: "key", code, down: true});
+    send({t: "key", code, down: false});
+    for (const modifier of [...modifiers].reverse()) send({t: "key", code: modifier, down: false});
+  }
+  function tapKey(code) {
+    pressKey(code, [...sticky]);
+    clearSticky();
+  }
+  function charCode(char) {
+    if (/^[a-z]$/i.test(char)) return `Key${char.toUpperCase()}`;
+    if (/^[0-9]$/.test(char)) return `Digit${char}`;
+    return CHAR_CODES[char] || null;
+  }
+  function typeText(text) {
+    const code = sticky.size && [...text].length === 1 ? charCode(text) : null;
+    if (code) { tapKey(code); return; }
+    send({t: "text", s: text});
+    clearSticky();
+  }
+  // Phone keyboards type most words as a composition; each change is typed straight away,
+  // correcting what was already sent, so text appears on the remote machine as it is typed.
+  function retype(text) {
+    let same = 0;
+    while (same < composed.length && same < text.length && composed[same] === text[same]) same += 1;
+    for (let index = composed.length; index > same; index -= 1) pressKey("Backspace");
+    if (text.length > same) typeText(text.slice(same));
+    composed = text;
+  }
+  function resetKeyboard() {
+    keyboard.value = softKeys ? SENTINEL : "";
+    if (softKeys) keyboard.setSelectionRange(keyboard.value.length, keyboard.value.length);
+  }
+  function clearSticky() {
+    sticky.clear();
+    for (const button of panel.querySelectorAll("[data-mod]")) button.setAttribute("aria-pressed", "false");
+  }
+  function showSoftKeys(on) {
+    softKeys = on;
+    const row = $("screen-soft-keys");
+    if (row) row.hidden = !on;
+    $("screen-soft-keyboard")?.setAttribute("aria-pressed", String(on));
+    composed = "";
+    if (on) {
+      resetKeyboard();
+      focusKeyboard();
+    } else {
+      clearSticky();
+      if (document.activeElement === keyboard) keyboard.blur();
+      keyboard.value = "";
+    }
+    requestResize();
+  }
   keyboard.addEventListener("keydown", event => {
     if (!controlling()) return;
     if (event.isComposing || event.keyCode === 229) return;
     const code = event.code;
     if (!code) {
-      if (event.key && event.key.length === 1) { event.preventDefault(); send({t: "text", s: event.key}); }
+      if (NAMED_KEYS.has(event.key)) { event.preventDefault(); tapKey(event.key); }
+      else if (event.key && event.key.length === 1) { event.preventDefault(); typeText(event.key); }
       return;
     }
     if (isPaste(event) && !event.repeat) {
@@ -977,14 +1476,44 @@
     if (text) void control("clipboard", {text}).catch(error => toast(error.message));
     pressPending(session);
   });
+  keyboard.addEventListener("beforeinput", event => {
+    if (!controlling() || !event.cancelable) return;
+    switch (event.inputType) {
+      case "insertText":
+        if (event.data) { event.preventDefault(); typeText(event.data); }
+        break;
+      case "insertLineBreak":
+      case "insertParagraph":
+        event.preventDefault();
+        tapKey("Enter");
+        break;
+      case "deleteContentBackward":
+      case "deleteWordBackward":
+        event.preventDefault();
+        tapKey("Backspace");
+        break;
+      case "deleteContentForward":
+        event.preventDefault();
+        tapKey("Delete");
+        break;
+    }
+  });
+  keyboard.addEventListener("compositionstart", () => { composed = ""; });
   keyboard.addEventListener("compositionend", event => {
-    if (controlling() && event.data) send({t: "text", s: event.data});
-    keyboard.value = "";
+    if (controlling()) {
+      if (softKeys) retype(event.data || "");
+      else if (event.data) send({t: "text", s: event.data});
+    }
+    composed = "";
+    resetKeyboard();
   });
   keyboard.addEventListener("input", event => {
-    // Text without a physical key (virtual keyboards, some IMEs) is typed as Unicode on the remote side.
-    if (controlling() && event.inputType === "insertText" && event.data) send({t: "text", s: event.data});
-    if (!event.isComposing) keyboard.value = "";
+    if (controlling()) {
+      if (softKeys && event.inputType === "insertCompositionText") retype(event.data || "");
+      // Text without a physical key (virtual keyboards, some IMEs) is typed as Unicode on the remote side.
+      else if (event.inputType === "insertText" && event.data) send({t: "text", s: event.data});
+    }
+    if (!event.isComposing) resetKeyboard();
   });
   keyboard.addEventListener("blur", () => {
     canvas.classList.remove("focused");
@@ -997,8 +1526,27 @@
       if (!steps || !controlling()) return;
       for (const [code, down] of steps) send({t: "key", code, down});
       button.closest("details").open = false;
-      focusKeyboard();
+      if (lastPointer !== "touch" || softKeys) focusKeyboard();
     });
+  }
+  for (const button of panel.querySelectorAll("[data-key], [data-mod]")) {
+    const act = () => {
+      if (!controlling()) return;
+      const modifier = button.dataset.mod;
+      if (modifier) {
+        if (sticky.has(modifier)) sticky.delete(modifier);
+        else sticky.add(modifier);
+        button.setAttribute("aria-pressed", String(sticky.has(modifier)));
+      } else {
+        tapKey(button.dataset.key);
+      }
+      if (softKeys && document.activeElement !== keyboard) focusKeyboard();
+    };
+    // Acting on pointerup and cancelling touchstart keeps the on-screen keyboard open on phones.
+    button.addEventListener("touchstart", event => event.preventDefault(), {passive: false});
+    button.addEventListener("mousedown", event => event.preventDefault());
+    button.addEventListener("pointerup", event => { if (event.button === 0) act(); });
+    button.addEventListener("click", event => { if (event.detail === 0) act(); });
   }
 
   // ---- clipboard -----------------------------------------------------------------------------
@@ -1167,57 +1715,85 @@
       $("screen-upload-start").disabled = false;
     }
   }
-  $("screen-upload-start").addEventListener("click", () => void uploadAll());
-  $("screen-upload-close").addEventListener("click", () => {
-    const s = session;
-    for (const upload of uploads) {
-      if (s && upload.uploadId && upload.screen === s.id && upload.status !== "done" && upload.status !== "sending") {
-        void post(`/v1/screens/${s.id}/files`, {action: "cancel", upload_id: upload.uploadId}).catch(() => {});
-      }
-    }
-    uploads = uploads.filter(upload => upload.status === "sending");
-    $("screen-uploads").hidden = true;
-  });
-  $("screen-upload").addEventListener("click", () => $("screen-file").click());
-  $("screen-file").addEventListener("change", () => {
-    openUploads($("screen-file").files);
-    $("screen-file").value = "";
-  });
   const hasFiles = event => [...(event.dataTransfer?.types || [])].includes("Files");
-  stage.addEventListener("dragenter", event => {
-    if (!hasFiles(event) || !active(session)) return;
-    event.preventDefault();
-    $("screen-drop").hidden = false;
-  });
-  stage.addEventListener("dragover", event => {
-    if (!hasFiles(event) || !active(session)) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
-    $("screen-drop").hidden = false;
-  });
-  stage.addEventListener("dragleave", event => {
-    if (!stage.contains(event.relatedTarget)) $("screen-drop").hidden = true;
-  });
-  stage.addEventListener("drop", event => {
-    if (!hasFiles(event)) return;
-    event.preventDefault();
-    $("screen-drop").hidden = true;
-    const items = [...(event.dataTransfer.items || [])].filter(item => item.kind === "file");
-    const folders = items.filter(item => item.webkitGetAsEntry?.()?.isDirectory);
-    if (folders.length) toast("Folders are not uploaded; drop the files inside them.");
-    const files = items.length
-      ? items.filter(item => !folders.includes(item)).map(item => item.getAsFile()).filter(Boolean)
-      : [...event.dataTransfer.files];
-    openUploads(files);
-  });
+  if (relay) {
+    // Files reach a listener through privy hub's verified transfer jobs, which this page cannot run.
+    stage.addEventListener("dragover", event => { if (hasFiles(event)) event.preventDefault(); });
+    stage.addEventListener("drop", event => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      toast("Uploading files needs privy hub's Screen Control; this page only views and controls the screen.");
+    });
+  } else {
+    $("screen-upload-start").addEventListener("click", () => void uploadAll());
+    $("screen-upload-close").addEventListener("click", () => {
+      const s = session;
+      for (const upload of uploads) {
+        if (s && upload.uploadId && upload.screen === s.id && upload.status !== "done" && upload.status !== "sending") {
+          void post(`/v1/screens/${s.id}/files`, {action: "cancel", upload_id: upload.uploadId}).catch(() => {});
+        }
+      }
+      uploads = uploads.filter(upload => upload.status === "sending");
+      $("screen-uploads").hidden = true;
+    });
+    $("screen-upload").addEventListener("click", () => $("screen-file").click());
+    $("screen-file").addEventListener("change", () => {
+      openUploads($("screen-file").files);
+      $("screen-file").value = "";
+    });
+    stage.addEventListener("dragenter", event => {
+      if (!hasFiles(event) || !active(session)) return;
+      event.preventDefault();
+      $("screen-drop").hidden = false;
+    });
+    stage.addEventListener("dragover", event => {
+      if (!hasFiles(event) || !active(session)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      $("screen-drop").hidden = false;
+    });
+    stage.addEventListener("dragleave", event => {
+      if (!stage.contains(event.relatedTarget)) $("screen-drop").hidden = true;
+    });
+    stage.addEventListener("drop", event => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      $("screen-drop").hidden = true;
+      const items = [...(event.dataTransfer.items || [])].filter(item => item.kind === "file");
+      const folders = items.filter(item => item.webkitGetAsEntry?.()?.isDirectory);
+      if (folders.length) toast("Folders are not uploaded; drop the files inside them.");
+      const files = items.length
+        ? items.filter(item => !folders.includes(item)).map(item => item.getAsFile()).filter(Boolean)
+        : [...event.dataTransfer.files];
+      openUploads(files);
+    });
+  }
 
   // ---- controls ------------------------------------------------------------------------------
   $("screen-connect").addEventListener("click", () => void connect());
   $("screen-disconnect").addEventListener("click", () => void disconnect());
-  $("screen-target").addEventListener("change", () => { note(); controls(); });
-  $("screen-search").addEventListener("input", () => { if (!session) renderTargets($("screen-target").value); });
-  $("screen-refresh-targets").addEventListener("click", () => void refresh());
-  document.addEventListener("screen-control-refresh", () => void refresh());
+  if (!relay) {
+    $("screen-target").addEventListener("change", () => { note(); controls(); });
+    $("screen-search").addEventListener("input", () => { if (!session) renderTargets($("screen-target").value); });
+    $("screen-refresh-targets").addEventListener("click", () => void refresh());
+    document.addEventListener("screen-control-refresh", () => void refresh());
+  }
+  document.addEventListener("pointerdown", event => { lastPointer = event.pointerType || "mouse"; }, true);
+  $("screen-touch-mode")?.addEventListener("click", () => {
+    prefs.direct = !prefs.direct;
+    store("direct", prefs.direct);
+    endGesture();
+    controls();
+    toast(prefs.direct
+      ? "Direct touch: tap where you want to click; hold to right-click."
+      : "Touchpad: drag to move the pointer; tap to click; tap with two fingers to right-click.");
+  });
+  $("screen-soft-keyboard")?.addEventListener("click", () => {
+    if (!controlling()) return;
+    if (!softKeys) showSoftKeys(true);
+    else if (document.activeElement !== keyboard) focusKeyboard();
+    else showSoftKeys(false);
+  });
   $("screen-redraw").addEventListener("click", () => void control("refresh").catch(error => message(error.message)));
   $("screen-display").addEventListener("change", () => {
     const value = $("screen-display").value, s = session;
@@ -1296,6 +1872,7 @@
     minimap.addEventListener(name, () => { mapDrag = null; minimap.classList.remove("dragging"); });
   }
   $("screen-view-only").addEventListener("change", () => {
+    endGesture();
     if (viewOnly()) releaseRemote();
     if (active(session)) {
       liveState();
@@ -1306,7 +1883,7 @@
     placeCursor();
   });
   $("screen-fullscreen").addEventListener("click", () => {
-    if (fullscreen()) void document.exitFullscreen().catch(error => toast(error.message));
+    if (fullscreen()) exitFullscreen();
     else void enterFullscreen();
   });
   $("screen-autohide").addEventListener("click", () => setAutohide(!prefs.autohide));
@@ -1331,16 +1908,10 @@
       hideTimer = null;
     }
   });
-  document.addEventListener("fullscreenchange", () => {
-    const full = fullscreen();
-    if (!full) navigator.keyboard?.unlock?.();
-    applyChrome();
-    if (full && prefs.autohide) {
-      reveal(true);
-      scheduleHide(1500);
-    }
-    requestResize();
-  });
+  document.addEventListener("fullscreenchange", chromeChanged);
+  document.addEventListener("webkitfullscreenchange", chromeChanged);
+  window.visualViewport?.addEventListener("resize", fitVisualViewport);
+  window.visualViewport?.addEventListener("scroll", fitVisualViewport);
   new ResizeObserver(requestResize).observe(stage);
   viewport.addEventListener("scroll", refreshView, {passive: true});
   document.addEventListener("visibilitychange", () => {
@@ -1365,8 +1936,15 @@
     s.statsAt = now;
     const sorted = [...s.latencies].sort((a, b) => a - b);
     const parts = [`${fps.toFixed(0)} fps`, `${rate < 10 ? rate.toFixed(1) : rate.toFixed(0)} KB/s`];
-    if (typeof s.rtt === "number") parts.push(`rtt ${Math.round(s.rtt)} ms`);
-    if (sorted.length) parts.push(`input ${Math.round(sorted[Math.floor(sorted.length / 2)])} ms`);
+    if (typeof s.rtt === "number") {
+      parts.push(`rtt ${Math.round(s.rtt)} ms`);
+      root.dataset.rttMs = String(Math.round(s.rtt));
+    }
+    if (sorted.length) {
+      const median = Math.round(sorted[Math.floor(sorted.length / 2)]);
+      parts.push(`input ${median} ms`);
+      root.dataset.inputMs = String(median);
+    }
     $("screen-stats").textContent = parts.join(" · ");
     root.dataset.fps = fps.toFixed(1);
     root.dataset.kbps = rate.toFixed(1);
@@ -1379,23 +1957,31 @@
     if (s && s.phase !== "closed") {
       s.phase = "closed";
       s.abort?.abort();
-      const url = `/v1/screens/${s.id}/close`;
-      const body = JSON.stringify({owner});
-      if (!navigator.sendBeacon(url, new Blob([body], {type: "application/json"}))) {
-        void fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body, keepalive: true});
-      }
+      transport.beacon(s);
     }
   }
   window.addEventListener("pagehide", leave);
   window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
 
+  transport = relay
+    ? window.PrivyScreenRelay.transport({
+      receive, reconnecting, resumed, resumeSettings, controls, message,
+      lost: (s, text) => ended(s, text),
+      rtt: (s, ms) => { s.rtt = ms; },
+      current: s => session === s && s.phase !== "closed"
+    })
+    : hubTransport;
   const params = new URL(location.href).searchParams;
   if (params.get("view_only") === "1") $("screen-view-only").checked = true;
   if (/^[0-9]+$/.test(params.get("display") || "")) prefs.display = Number(params.get("display"));
   applyChrome();
-  renderTargets(root.dataset.target);
-  if (root.dataset.target) {
-    if (targets.some(target => target.id === root.dataset.target)) void connect();
-    else message("That machine is offline or does not offer Screen Control.");
+  if (relay) {
+    controls();
+  } else {
+    renderTargets(root.dataset.target);
+    if (root.dataset.target) {
+      if (targets.some(target => target.id === root.dataset.target)) void connect();
+      else message("That machine is offline or does not offer Screen Control.");
+    }
   }
 })();

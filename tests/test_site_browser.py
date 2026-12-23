@@ -1,0 +1,652 @@
+"""The static Screen Control site in Chromium and WebKit, against a simulated Azure Relay.
+
+Playwright routes the page's Relay WebSocket to an in-process listener (a real ScreenManager over a
+synthetic desktop), so the site's SAS signing, its Relay transport, and the listener's protocol code
+all run without Relay credentials.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import collections
+import contextlib
+import functools
+import hashlib
+import hmac
+import http.server
+import json
+import threading
+import time
+import urllib.parse
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+from screen_fakes import RecordingBanner, SyntheticDesktop, presses
+
+from privy import _relay
+from privy._wschannel import ChannelClosed
+from privy.hub.screen_site import build_site
+from privy.screen import Monitor, ScreenManager
+
+async_api = pytest.importorskip("playwright.async_api", reason="optional browser checks require playwright")
+
+NAMESPACE = "privy-test.servicebus.windows.net"
+ENTITY = "desk_windows"
+KEY = base64.b64encode(bytes(range(32))).decode()
+CONNECTION = f"Endpoint=sb://{NAMESPACE}/;SharedAccessKeyName=all;SharedAccessKey={KEY};EntityPath={ENTITY}"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+WIDE = Monitor(0, 0, 1600, 900, primary=True, name="SYNTHETIC1")
+TALL = Monitor(-900, 60, 900, 1600, name="SYNTHETIC2")
+
+
+class QuietSite(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {
+        **http.server.SimpleHTTPRequestHandler.extensions_map,
+        ".js": "text/javascript",
+        ".webmanifest": "application/manifest+json",
+    }
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+@pytest.fixture(scope="module")
+def site(tmp_path_factory):
+    root = tmp_path_factory.mktemp("site")
+    build_site(root, COMMIT)
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(QuietSite, directory=str(root))
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/"
+    server.shutdown()
+    server.server_close()
+
+
+class RouteChannel:
+    """The listener's end of one page WebSocket, routed by Playwright instead of Azure Relay."""
+
+    def __init__(self, route, loop) -> None:
+        self.route, self.loop = route, loop
+        self._cond = threading.Condition()
+        self._inbox: collections.deque = collections.deque()
+        self._reason: str | None = None
+        self.received: list[str | bytes] = []
+
+    @property
+    def closed(self) -> bool:
+        with self._cond:
+            return self._reason is not None
+
+    @property
+    def closed_reason(self) -> str | None:
+        with self._cond:
+            return self._reason
+
+    def deliver(self, message: str | bytes) -> None:
+        with self._cond:
+            if self._reason is None:
+                self._inbox.append(message)
+                self.received.append(message)
+                self._cond.notify_all()
+
+    def finish(self, reason: str) -> None:
+        with self._cond:
+            if self._reason is None:
+                self._reason = reason
+            self._cond.notify_all()
+
+    def send(self, message: str | bytes) -> None:
+        if self.closed:
+            raise ChannelClosed(self.closed_reason or "closed")
+
+        def forward() -> None:
+            with contextlib.suppress(Exception):
+                self.route.send(message)
+
+        try:
+            self.loop.call_soon_threadsafe(forward)
+        except RuntimeError:
+            self.finish("browser closed")
+            raise ChannelClosed("browser closed") from None
+
+    def recv(self, timeout: float | None = None) -> str | bytes | None:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while not self._inbox:
+                if self._reason is not None:
+                    raise ChannelClosed(self._reason)
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return None
+                self._cond.wait(remaining)
+            return self._inbox.popleft()
+
+    def close(self, reason: str = "closed") -> None:
+        if not self.closed:
+            with contextlib.suppress(RuntimeError):
+                self.loop.call_soon_threadsafe(
+                    lambda: asyncio.ensure_future(self.route.close(code=1000, reason=reason))
+                )
+        self.finish(reason)
+
+    def pending_send_bytes(self) -> int:
+        return 0
+
+    def hello(self) -> dict:
+        return json.loads(self.received[0])
+
+
+class FakeRelay:
+    """Accepts the page's sender connections the way Azure Relay does and hands each to the listener."""
+
+    def __init__(self, manager: ScreenManager) -> None:
+        self.manager = manager
+        self.urls: list[str] = []
+        self.channels: list[RouteChannel] = []
+
+    async def handle(self, route) -> None:
+        self.urls.append(route.url)
+        channel = RouteChannel(route, asyncio.get_running_loop())
+        self.channels.append(channel)
+        route.on_message(channel.deliver)
+        route.on_close(lambda code, reason: channel.finish("closed by peer"))
+        threading.Thread(target=self.manager.serve, args=(channel,), daemon=True).start()
+
+    async def drop(self) -> None:
+        """The network goes away: the socket closes without the listener saying goodbye."""
+        channel = self.channels[-1]
+        channel.finish("network lost")
+        await channel.route.close(code=4001, reason="network lost")
+
+
+@contextlib.asynccontextmanager
+async def workspace(engine: str, *, device: str | None = None, displays=None, init_script: str | None = None):
+    desktop = SyntheticDesktop(displays or [WIDE, TALL])
+    banners: list[RecordingBanner] = []
+
+    def banner(stop):
+        banners.append(RecordingBanner(stop))
+        return banners[-1]
+
+    manager = ScreenManager(backend_factory=lambda: desktop, banner_factory=banner)
+    relay = FakeRelay(manager)
+    async with async_api.async_playwright() as playwright:
+        browser = await getattr(playwright, engine).launch()
+        options = dict(playwright.devices[device]) if device else {"viewport": {"width": 1400, "height": 950}}
+        context = await browser.new_context(**options)
+        if init_script:
+            await context.add_init_script(init_script)
+        page = await context.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def console(message) -> None:
+            # WebKit's own <select> rendering trips style-src-attr; nothing on the page uses inline styles.
+            if message.type == "error" and not (engine == "webkit" and "Refused to apply" in message.text):
+                errors.append(message.text)
+
+        page.on("console", console)
+        await page.route_web_socket(lambda url: url.startswith(f"wss://{NAMESPACE}/"), relay.handle)
+        try:
+            yield SimpleNamespace(
+                page=page, context=context, desktop=desktop, relay=relay, banners=banners, errors=errors
+            )
+        finally:
+            await browser.close()
+            manager.close()
+
+
+async def dataset(page) -> dict[str, str]:
+    return await page.locator("#screen-control").evaluate("root => ({...root.dataset})")
+
+
+async def wait_frames(page, count: int) -> None:
+    await page.wait_for_function(
+        "count => Number(document.querySelector('#screen-control').dataset.frames || 0) >= count", arg=count
+    )
+
+
+async def connect(page, site: str, connection: str = CONNECTION, *, tap: bool = False) -> None:
+    await page.goto(site)
+    await page.fill("#screen-connection", connection)
+    await (page.tap if tap else page.click)("#screen-connect")
+    await wait_frames(page, 1)
+
+
+async def events_until(desktop: SyntheticDesktop, predicate) -> list[tuple]:
+    return await asyncio.to_thread(desktop.wait_for, predicate)
+
+
+async def settled(desktop: SyntheticDesktop) -> int:
+    """How many events the desktop has, once input still in flight has arrived."""
+    count = -1
+    while count != len(desktop.events):
+        count = len(desktop.events)
+        await asyncio.sleep(0.4)
+    return count
+
+
+async def received(channel: RouteChannel, message: dict) -> None:
+    text = json.dumps(message, separators=(",", ":"))
+    deadline = time.monotonic() + 5
+    while text not in channel.received:
+        assert time.monotonic() < deadline, f"the listener never received {text}"
+        await asyncio.sleep(0.02)
+
+
+def signed_with_key(token: str) -> dict[str, str]:
+    """The token's claims, after checking its signature against the test key the way Azure Relay does."""
+    claims = dict(part.split("=", 1) for part in token.removeprefix("SharedAccessSignature ").split("&"))
+    digest = hmac.new(KEY.encode(), f"{claims['sr']}\n{claims['se']}".encode(), hashlib.sha256).digest()
+    assert urllib.parse.unquote(claims["sig"]) == base64.b64encode(digest).decode()
+    return claims
+
+
+async def canvas_point(page, rect: Monitor, x: int, y: int) -> tuple[float, float]:
+    """Where on the page the remote pixel (x, y) of ``rect`` is drawn."""
+    return tuple(
+        await page.locator("#screen-canvas").evaluate(
+            """(canvas, [x, y, left, top, width, height]) => {
+              const box = canvas.getBoundingClientRect();
+              const sx = Math.floor((x - left) * canvas.width / width), sy = Math.floor((y - top) * canvas.height / height);
+              return [box.left + (sx + 0.5) * box.width / canvas.width, box.top + (sy + 0.5) * box.height / canvas.height];
+            }""",
+            [x, y, rect.left, rect.top, rect.width, rect.height],
+        )
+    )
+
+
+def near(point: tuple[int, int], expected: tuple[int, int], slack: int = 3) -> bool:
+    return abs(point[0] - expected[0]) <= slack and abs(point[1] - expected[1]) <= slack
+
+
+def run(scenario) -> None:
+    asyncio.run(scenario)
+
+
+def test_connection_string_is_validated_masked_and_remembered_only_when_asked(site):
+    async def scenario():
+        async with workspace("chromium") as w:
+            page = w.page
+            await page.goto(site)
+            field = page.locator("#screen-connection")
+            assert await field.get_attribute("type") == "password"
+            assert await page.locator("#screen-connect").is_disabled()
+            namespace_only = f"Endpoint=sb://{NAMESPACE}/;SharedAccessKeyName=all;SharedAccessKey={KEY}"
+            for text, problem in (
+                ("SharedAccessSignature sr=x&sig=y&se=1&skn=all", "That is a SAS token"),
+                (namespace_only, "EntityPath is missing"),
+                (CONNECTION.replace(f"sb://{NAMESPACE}/", "https://example.com/"), "Endpoint must look like"),
+                (CONNECTION.replace(KEY, "not a key!"), "SharedAccessKey must be the policy's base64 key"),
+                (CONNECTION + ";Password=x", "holds only Endpoint"),
+                (CONNECTION + ";EntityPath=other", "EntityPath appears twice"),
+                (CONNECTION.replace(ENTITY, "../desk"), "EntityPath must be a Hybrid Connection name"),
+            ):
+                await field.fill(text)
+                await page.click("#screen-connect")
+                await async_api.expect(page.locator("#screen-connection-error")).to_contain_text(problem)
+                assert await field.get_attribute("aria-invalid") == "true"
+            assert w.relay.urls == []
+
+            await field.fill(f'  "{CONNECTION}"\n')
+            await page.click("#screen-connect")
+            await wait_frames(page, 1)
+            assert await field.input_value() == CONNECTION
+            assert await page.locator("#screen-connection-error").is_hidden()
+            assert await page.evaluate("() => localStorage.length") == 0
+            await page.click("#screen-disconnect")
+
+            await page.check("#screen-remember")
+            await page.click("#screen-connect")
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-control').dataset.state === 'live'"
+            )
+            assert await page.evaluate("() => localStorage.getItem('privy.screen.connection')") == CONNECTION
+            await page.click("#screen-disconnect")
+            await page.reload()
+            assert await field.input_value() == CONNECTION and await page.is_checked("#screen-remember")
+            await page.uncheck("#screen-remember")
+            assert await page.evaluate("() => localStorage.length") == 0
+            assert not w.errors
+
+    run(scenario())
+
+
+def test_sas_token_matches_python_and_each_connection_signs_a_short_lived_one(site):
+    async def scenario():
+        async with workspace("chromium") as w:
+            page = w.page
+            await page.goto(site)
+            expiry = 1_900_000_000
+            signed = await page.evaluate(
+                "([ns, path, name, key, expiry]) => PrivyScreenRelay.signSas(ns, path, name, key, expiry)",
+                [NAMESPACE, ENTITY, "all", KEY, expiry],
+            )
+            with mock.patch.object(_relay.time, "time", return_value=expiry - 600):
+                assert signed == _relay.create_sas_token(NAMESPACE, ENTITY, "all", KEY, 600)
+
+            await connect(page, site)
+            url = urllib.parse.urlsplit(w.relay.urls[0])
+            query = urllib.parse.parse_qs(url.query)
+            assert (url.netloc, url.path) == (NAMESPACE, f"/$hc/{ENTITY}")
+            assert query["sb-hc-action"] == ["connect"] and "sb-hc-id" not in query
+            claims = signed_with_key(query["sb-hc-token"][0])
+            assert urllib.parse.unquote(claims["sr"]) == f"http://{NAMESPACE}/{ENTITY}"
+            assert 0 < int(claims["se"]) - time.time() <= 600
+            assert w.relay.channels[0].hello()["viewer"]["user"] == "web"
+            assert not w.errors
+
+    run(scenario())
+
+
+def test_desktop_session_renders_switches_displays_types_and_keeps_view_only_and_full_screen(site):
+    async def scenario():
+        async with workspace("chromium") as w:
+            page, desktop = w.page, w.desktop
+            await page.add_init_script(
+                "window.__csp = []; document.addEventListener('securitypolicyviolation', e => window.__csp.push(e.violatedDirective));"
+            )
+            await connect(page, site)
+            assert (
+                w.banners[0].texts[-1].startswith("web@")
+                and "controlling this screen" in w.banners[0].texts[-1]
+            )
+            await page.wait_for_function(
+                "() => Number(document.querySelector('#screen-control').dataset.rttMs) >= 0"
+            )
+
+            x, y = await canvas_point(page, WIDE, 800, 450)
+            await page.mouse.click(x, y)
+            button, point = presses(await events_until(desktop, lambda events: presses(events)))[-1]
+            assert button == "left" and near(point, (800, 450), 2)
+
+            await page.keyboard.type("hi")
+            events = await events_until(desktop, lambda events: ("key", "KeyI", False) in events)
+            assert [e for e in events if e[0] == "key"][-4:] == [
+                ("key", "KeyH", True),
+                ("key", "KeyH", False),
+                ("key", "KeyI", True),
+                ("key", "KeyI", False),
+            ]
+
+            before = (await dataset(page))["epoch"]
+            await page.select_option("#screen-display", "2")
+            await page.wait_for_function(
+                "epoch => document.querySelector('#screen-control').dataset.epoch !== epoch", arg=before
+            )
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-control').dataset.display === '2'"
+            )
+            x, y = await canvas_point(page, TALL, -450, 860)
+            count = len(presses(desktop.events))
+            await page.mouse.click(x, y)
+            events = await events_until(desktop, lambda events: len(presses(events)) > count)
+            assert near(presses(events)[-1][1], (-450, 860), 2)
+
+            await page.click("#screen-fullscreen")
+            await page.wait_for_function("() => document.fullscreenElement?.id === 'screen-panel'")
+            assert (await page.locator("#screen-bar").bounding_box())["y"] == 0
+            await page.click("#screen-fullscreen")
+            await page.wait_for_function("() => !document.fullscreenElement")
+
+            await page.check("#screen-view-only")
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-state').textContent === 'View only'"
+            )
+            await received(w.relay.channels[-1], {"type": "settings", "view_only": True})
+            count = len(presses(desktop.events))
+            await page.mouse.click(x, y)
+            await page.keyboard.type("no")
+            await page.wait_for_timeout(500)
+            assert len(presses(desktop.events)) == count and ("key", "KeyN", True) not in desktop.events
+            assert await page.evaluate("() => window.__csp") == [] and not w.errors
+
+    run(scenario())
+
+
+def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_machine_does_not(site):
+    async def scenario():
+        async with workspace("chromium") as w:
+            page, desktop, relay = w.page, w.desktop, w.relay
+            await connect(page, site)
+            await page.click("#screen-zoom-level")
+            await page.wait_for_function("() => document.querySelector('#screen-canvas').width === 1600")
+            zoom = (await dataset(page))["zoom"]
+
+            await relay.drop()
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-control').dataset.state === 'reconnecting'"
+            )
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-control').dataset.state === 'live'"
+            )
+            assert len(relay.urls) == 2
+            hello = relay.channels[1].hello()
+            assert (hello["display"], hello["max_width"], hello["max_height"]) == (1, 1600, 900)
+            assert (await dataset(page))["zoom"] == zoom
+            frames = int((await dataset(page))["frames"])
+            await wait_frames(page, frames + 1)
+            x, y = await canvas_point(page, WIDE, 1200, 300)
+            count = len(presses(desktop.events))
+            await page.mouse.click(x, y)
+            events = await events_until(desktop, lambda events: len(presses(events)) > count)
+            assert presses(events)[-1] == ("left", (1200, 300))
+
+            w.banners[0].on_stop()
+            await async_api.expect(page.locator("#screen-message")).to_contain_text("stopped the session")
+            await page.wait_for_timeout(1500)
+            assert len(relay.urls) == 2 and (await dataset(page))["state"] == "ended"
+            assert not w.errors
+
+    run(scenario())
+
+
+async def touch(cdp, kind: str, *points: tuple[float, float]) -> None:
+    await cdp.send(
+        "Input.dispatchTouchEvent",
+        {"type": kind, "touchPoints": [{"x": x, "y": y, "id": index} for index, (x, y) in enumerate(points)]},
+    )
+
+
+async def stroke(cdp, start: tuple[float, float], delta: tuple[float, float], steps: int = 10) -> None:
+    """A slow one-finger drag: no pointer acceleration applies."""
+    await touch(cdp, "touchStart", start)
+    for step in range(1, steps + 1):
+        await asyncio.sleep(0.04)
+        await touch(
+            cdp, "touchMove", (start[0] + delta[0] * step / steps, start[1] + delta[1] * step / steps)
+        )
+    await touch(cdp, "touchEnd")
+
+
+def test_phone_touchpad_direct_touch_pinch_and_keyboard_on_a_pixel(site):
+    async def scenario():
+        async with workspace("chromium", device="Pixel 7") as w:
+            page, desktop = w.page, w.desktop
+            await connect(page, site, tap=True)
+            cdp = await w.context.new_cdp_session(page)
+            box = await page.locator("#screen-canvas").bounding_box()
+            middle = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            await async_api.expect(page.locator("#screen-touch-mode")).to_have_text("Touchpad")
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-cursor') && !document.querySelector('#screen-cursor').hidden"
+            )
+
+            await touch(cdp, "touchStart", middle)
+            await touch(cdp, "touchEnd")
+            events = await events_until(desktop, lambda events: presses(events))
+            assert near(presses(events)[-1][1], (100, 100))
+
+            # A stroke moves the pointer as far, on the picture, as the finger moved; a tap clicks there.
+            await asyncio.sleep(0.45)
+            await stroke(cdp, middle, (60, 30))
+            await asyncio.sleep(0.45)
+            await touch(cdp, "touchStart", middle)
+            await touch(cdp, "touchEnd")
+            events = await events_until(desktop, lambda events: len(presses(events)) >= 2)
+            moved = (
+                100 + round(60 * WIDE.width / box["width"]),
+                100 + round(30 * WIDE.height / box["height"]),
+            )
+            assert near(presses(events)[-1][1], moved, 4)
+
+            # Tap, then touch again and drag: the left button is held for the drag.
+            await stroke(cdp, middle, (-30, 0))
+            events = await events_until(
+                desktop,
+                lambda events: len(presses(events)) >= 3 and events[-1][:3] == ("button", "left", False),
+            )
+            dragged = (moved[0] - round(30 * WIDE.width / box["width"]), moved[1])
+            assert near(presses(events)[-1][1], moved, 4) and near(events[-1][3], dragged, 4)
+
+            await asyncio.sleep(0.45)
+            await touch(cdp, "touchStart", middle, (middle[0] + 40, middle[1]))
+            await touch(cdp, "touchEnd")
+            events = await events_until(
+                desktop, lambda events: any(e[:3] == ("button", "right", True) for e in events)
+            )
+            right = [e for e in events if e[:3] == ("button", "right", True)][-1]
+            assert near(right[3], dragged, 4)
+
+            fingers = [middle, (middle[0] + 40, middle[1])]
+            await touch(cdp, "touchStart", *fingers)
+            for step in range(1, 7):
+                await touch(cdp, "touchMove", *[(fx, fy - 12 * step) for fx, fy in fingers])
+            await touch(cdp, "touchEnd")
+            events = await events_until(desktop, lambda events: any(e[0] == "wheel" for e in events))
+            assert all(e[2] > 0 for e in events if e[0] == "wheel")
+
+            before = await settled(desktop)
+            await touch(cdp, "touchStart", (middle[0] - 30, middle[1]), (middle[0] + 30, middle[1]))
+            for step in range(1, 9):
+                await touch(
+                    cdp,
+                    "touchMove",
+                    (middle[0] - 30 - 15 * step, middle[1]),
+                    (middle[0] + 30 + 15 * step, middle[1]),
+                )
+            await touch(cdp, "touchEnd")
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-control').dataset.zoom !== 'fit'"
+            )
+            assert [e for e in desktop.events[before:] if e[0] in ("button", "wheel", "key")] == []
+
+            await page.tap("#screen-zoom-level")
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-control').dataset.zoom === 'fit'"
+            )
+            await page.tap("#screen-touch-mode")
+            await async_api.expect(page.locator("#screen-touch-mode")).to_have_text("Direct touch")
+            x, y = await canvas_point(page, WIDE, 1300, 200)
+            count = len(presses(desktop.events))
+            await touch(cdp, "touchStart", (x, y))
+            await touch(cdp, "touchEnd")
+            events = await events_until(desktop, lambda events: len(presses(events)) > count)
+            assert near(presses(events)[-1][1], (1300, 200), 3)
+            await touch(cdp, "touchStart", (x, y))
+            await asyncio.sleep(0.8)
+            await touch(cdp, "touchEnd")
+            await events_until(
+                desktop, lambda events: sum(e[:3] == ("button", "right", True) for e in events) >= 2
+            )
+
+            await page.tap("#screen-soft-keyboard")
+            await async_api.expect(page.locator("#screen-soft-keys")).to_be_visible()
+            assert await page.evaluate("() => document.activeElement.id") == "screen-keyboard"
+            await page.keyboard.insert_text("hey")
+            await events_until(desktop, lambda events: ("text", "hey") in events)
+            await page.tap("[data-mod=ControlLeft]")
+            await async_api.expect(page.locator("[data-mod=ControlLeft]")).to_have_attribute(
+                "aria-pressed", "true"
+            )
+            await page.keyboard.insert_text("c")
+            events = await events_until(desktop, lambda events: ("key", "KeyC", False) in events)
+            tail = [e for e in events if e[0] == "key"][-4:]
+            assert tail == [
+                ("key", "ControlLeft", True),
+                ("key", "KeyC", True),
+                ("key", "KeyC", False),
+                ("key", "ControlLeft", False),
+            ]
+            await async_api.expect(page.locator("[data-mod=ControlLeft]")).to_have_attribute(
+                "aria-pressed", "false"
+            )
+            await page.tap("[data-key=Escape]")
+            await events_until(desktop, lambda events: ("key", "Escape", False) in events)
+            assert not desktop.pressed_keys and not desktop.pressed_buttons
+            assert not w.errors
+
+    run(scenario())
+
+
+# iPhone Safari has no element full screen; Playwright's WebKit does, so the test takes it away.
+NO_ELEMENT_FULLSCREEN = "Object.defineProperty(Document.prototype, 'fullscreenEnabled', {get: () => false});"
+
+
+async def pinch(page, center: tuple[float, float], spread: float) -> None:
+    """Two touch pointers moving apart, as WebKit on iOS reports a pinch."""
+    await page.evaluate(
+        """([cx, cy, spread]) => {
+          const viewport = document.querySelector("#screen-viewport");
+          const fire = (type, id, x) => viewport.dispatchEvent(new PointerEvent(type, {
+            pointerId: id, pointerType: "touch", isPrimary: id === 11, clientX: x, clientY: cy, bubbles: true, cancelable: true}));
+          fire("pointerdown", 11, cx - 30);
+          fire("pointerdown", 12, cx + 30);
+          for (let step = 1; step <= 8; step += 1) {
+            fire("pointermove", 11, cx - 30 - spread * step / 8);
+            fire("pointermove", 12, cx + 30 + spread * step / 8);
+          }
+          fire("pointerup", 11, cx - 30 - spread);
+          fire("pointerup", 12, cx + 30 + spread);
+        }""",
+        [center[0], center[1], spread],
+    )
+
+
+def test_iphone_taps_pinch_full_screen_fallback_and_keyboard_in_webkit(site):
+    async def scenario():
+        async with workspace("webkit", device="iPhone 15", init_script=NO_ELEMENT_FULLSCREEN) as w:
+            page, desktop = w.page, w.desktop
+            await connect(page, site, tap=True)
+            assert w.relay.channels[0].hello()["viewer"] == {"user": "web", "host": "iPhone"}
+            await async_api.expect(page.locator("#screen-touch-mode")).to_be_visible()
+            box = await page.locator("#screen-canvas").bounding_box()
+            middle = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            await page.wait_for_function("() => !document.querySelector('#screen-cursor').hidden")
+            await page.touchscreen.tap(*middle)
+            events = await events_until(desktop, lambda events: presses(events))
+            assert near(presses(events)[-1][1], (100, 100))
+
+            before = await settled(desktop)
+            await pinch(page, middle, 90)
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-control').dataset.zoom !== 'fit'"
+            )
+            assert [e for e in desktop.events[before:] if e[0] in ("button", "wheel", "key")] == []
+            await async_api.expect(page.locator("#screen-minimap")).to_be_visible()
+
+            await page.tap("#screen-fullscreen")
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-panel').classList.contains('maximized')"
+            )
+            panel = await page.locator("#screen-panel").bounding_box()
+            viewport = page.viewport_size
+            assert (panel["x"], panel["y"], panel["width"]) == (0, 0, viewport["width"])
+            assert (await page.locator("#screen-bar").bounding_box())["y"] <= 60
+            await async_api.expect(page.locator("#screen-fullscreen")).to_have_text("Exit full screen")
+            await page.tap("#screen-fullscreen")
+            await page.wait_for_function(
+                "() => !document.querySelector('#screen-panel').classList.contains('maximized')"
+            )
+
+            await page.tap("#screen-soft-keyboard")
+            await async_api.expect(page.locator("#screen-soft-keys")).to_be_visible()
+            await page.keyboard.insert_text("ok")
+            await events_until(desktop, lambda events: ("text", "ok") in events)
+            assert not w.errors
+
+    run(scenario())
