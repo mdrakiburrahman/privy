@@ -210,10 +210,13 @@ async def wait_frames(page, count: int) -> None:
     )
 
 
-async def connect(page, site: str, connection: str = CONNECTION, *, tap: bool = False) -> None:
+async def connect(page, site: str, connection: str = CONNECTION, *, via: str = "click") -> None:
     await page.goto(site)
     await page.fill("#screen-connection", connection)
-    await (page.tap if tap else page.click)("#screen-connect")
+    if via == "enter":
+        await page.press("#screen-connection", "Enter")
+    else:
+        await getattr(page, via)("#screen-connect")
     await wait_frames(page, 1)
 
 
@@ -467,7 +470,7 @@ def test_phone_touchpad_direct_touch_pinch_and_keyboard_on_a_pixel(site):
     async def scenario():
         async with workspace("chromium", device="Pixel 7") as w:
             page, desktop = w.page, w.desktop
-            await connect(page, site, tap=True)
+            await connect(page, site, via="tap")
             cdp = await w.context.new_cdp_session(page)
             box = await page.locator("#screen-canvas").bounding_box()
             middle = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
@@ -587,23 +590,31 @@ def test_phone_touchpad_direct_touch_pinch_and_keyboard_on_a_pixel(site):
 NO_ELEMENT_FULLSCREEN = "Object.defineProperty(Document.prototype, 'fullscreenEnabled', {get: () => false});"
 
 
-async def pinch(page, center: tuple[float, float], spread: float) -> None:
-    """Two touch pointers moving apart, as WebKit on iOS reports a pinch."""
+async def touches_on_screen(page, strokes: list[list[tuple[float, float]]]) -> None:
+    """Touch pointers on the remote screen, as WebKit on iOS reports them: one stroke per finger,
+    all fingers down at their first point, moving in step, and lifting at their last."""
     await page.evaluate(
-        """([cx, cy, spread]) => {
+        """strokes => {
           const viewport = document.querySelector("#screen-viewport");
-          const fire = (type, id, x) => viewport.dispatchEvent(new PointerEvent(type, {
-            pointerId: id, pointerType: "touch", isPrimary: id === 11, clientX: x, clientY: cy, bubbles: true, cancelable: true}));
-          fire("pointerdown", 11, cx - 30);
-          fire("pointerdown", 12, cx + 30);
-          for (let step = 1; step <= 8; step += 1) {
-            fire("pointermove", 11, cx - 30 - spread * step / 8);
-            fire("pointermove", 12, cx + 30 + spread * step / 8);
+          const fire = (type, index, [x, y]) => viewport.dispatchEvent(new PointerEvent(type, {
+            pointerId: 11 + index, pointerType: "touch", isPrimary: index === 0, clientX: x, clientY: y,
+            bubbles: true, cancelable: true}));
+          strokes.forEach((points, index) => fire("pointerdown", index, points[0]));
+          for (let step = 1; step < strokes[0].length; step += 1) {
+            strokes.forEach((points, index) => fire("pointermove", index, points[step]));
           }
-          fire("pointerup", 11, cx - 30 - spread);
-          fire("pointerup", 12, cx + 30 + spread);
+          strokes.forEach((points, index) => fire("pointerup", index, points.at(-1)));
         }""",
-        [center[0], center[1], spread],
+        strokes,
+    )
+
+
+async def pinch(page, center: tuple[float, float], spread: float) -> None:
+    cx, cy = center
+    steps = [step / 8 for step in range(9)]
+    await touches_on_screen(
+        page,
+        [[(cx - 30 - spread * s, cy) for s in steps], [(cx + 30 + spread * s, cy) for s in steps]],
     )
 
 
@@ -611,13 +622,15 @@ def test_iphone_taps_pinch_full_screen_fallback_and_keyboard_in_webkit(site):
     async def scenario():
         async with workspace("webkit", device="iPhone 15", init_script=NO_ELEMENT_FULLSCREEN) as w:
             page, desktop = w.page, w.desktop
-            await connect(page, site, tap=True)
+            # The keyboard's Go key: desktop WebKit leaves a hovering mouse wherever it emulates a tap,
+            # which a phone never has, and the picture appears under that mouse.
+            await connect(page, site, via="enter")
             assert w.relay.channels[0].hello()["viewer"] == {"user": "web", "host": "iPhone"}
-            await async_api.expect(page.locator("#screen-touch-mode")).to_be_visible()
+            await async_api.expect(page.locator("#screen-touch-mode")).to_have_text("Touchpad")
+            await async_api.expect(page.locator("#screen-cursor")).to_be_visible()
             box = await page.locator("#screen-canvas").bounding_box()
             middle = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-            await page.wait_for_function("() => !document.querySelector('#screen-cursor').hidden")
-            await page.touchscreen.tap(*middle)
+            await touches_on_screen(page, [[middle]])
             events = await events_until(desktop, lambda events: presses(events))
             assert near(presses(events)[-1][1], (100, 100))
 
