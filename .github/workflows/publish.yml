@@ -117,3 +117,36 @@ jobs:
         env:
           BASE64_ENV: ${{ secrets.BASE64_ENV }}
         run: ./scripts/publish_release.sh
+
+  deploy-site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    concurrency:
+      group: privy-site-deploy
+      cancel-in-progress: false
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.13"
+          enable-cache: true
+
+      - name: Build the Screen Control site
+        run: ./scripts/build_site.sh
+
+      - name: Deploy the Screen Control site
+        env:
+          BASE64_ENV: ${{ secrets.BASE64_ENV }}
+        run: ./scripts/deploy_site.sh

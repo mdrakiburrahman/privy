@@ -45,8 +45,22 @@ jobs:
       - name: Check source
         run: ./scripts/check_ci.sh
 
-      - name: Check Remote Exec in Chromium
+      - name: Install browser system libraries
+        run: uv run --locked --with playwright==1.64.1 python -m playwright install-deps chromium webkit
+
+      - name: Check hub pages and the Screen Control site in Chromium and WebKit
         run: ./scripts/check_hub_browser.sh
+
+      - name: Build the Screen Control site
+        run: ./scripts/build_site.sh
+
+      - name: Upload site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: privy-site-${{ github.sha }}
+          path: dist/site
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Build release artifacts
         run: ./scripts/build_release.sh

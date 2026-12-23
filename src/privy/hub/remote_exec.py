@@ -107,9 +107,8 @@ Run at a shell prompt. For questions, passwords, or interactive tools, use <stro
 """
 
 
-EXEC_CSS = (
-    _asset("xterm.css")
-    + """
+#: The workspace look shared by Remote Exec and Screen Control (the static site reuses it).
+EXEC_PAGE_CSS = """
 .terminal-icon{width:18px;height:18px;vertical-align:middle;flex-shrink:0}
 .remote-link{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:5px;
 padding:2px 6px;margin-top:5px;font-size:10px;background:var(--accent-soft)}
@@ -201,7 +200,8 @@ font:10px var(--mono);color:#829ba6;background:#12212a}
 .exec-session-actions{width:100%;justify-content:flex-end}.exec-terminal-foot{font-size:9px}
 .exec-terminal-foot>span:last-child{display:none}.exec-bottom{line-height:1.8}}
 """
-)
+
+EXEC_CSS = _asset("xterm.css") + EXEC_PAGE_CSS
 
 EXEC_JS = (
     _asset("xterm.js")

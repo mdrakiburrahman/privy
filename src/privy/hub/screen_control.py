@@ -62,23 +62,126 @@ def screen_targets(service: Any, report: dict[str, Any]) -> list[dict[str, Any]]
     return targets
 
 
-def workspace(service: Any, report: dict[str, Any], selected: str) -> str:
-    data = html.escape(json.dumps(screen_targets(service, report), ensure_ascii=True), quote=True)
+TOUCH_ICON = _icon(
+    '<path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V10m0-1.5a1.5 1.5 0 0 1 3 0V11m0-1a1.5 1.5 0 0 1 3 0v4.5A6.5 6.5 0 0 1 11.5 21h-.6a5 5 0 0 1-4-2l-2.6-3.6a1.5 1.5 0 0 1 2.3-1.9L9 15"/>'
+)
+KEYBOARD_ICON = _icon(
+    '<rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h1m3 0h1m3 0h1m3 0h.01M7 14h10"/>'
+)
+KEY_MENU = (
+    ("win", "Win"),
+    ("alt-tab", "Alt+Tab"),
+    ("ctrl-esc", "Ctrl+Esc"),
+    ("task-manager", "Ctrl+Shift+Esc"),
+    ("print-screen", "PrtScn"),
+)
+#: The row above a phone's keyboard: modifiers stick to the next key, the rest are pressed at once.
+SPECIAL_KEYS = (
+    ("key", "Escape", "Esc"),
+    ("key", "Tab", "Tab"),
+    ("mod", "ControlLeft", "Ctrl"),
+    ("mod", "AltLeft", "Alt"),
+    ("mod", "ShiftLeft", "Shift"),
+    ("mod", "MetaLeft", "Win"),
+    ("key", "ArrowLeft", "←"),
+    ("key", "ArrowUp", "↑"),
+    ("key", "ArrowDown", "↓"),
+    ("key", "ArrowRight", "→"),
+    ("key", "Home", "Home"),
+    ("key", "End", "End"),
+    ("key", "PageUp", "PgUp"),
+    ("key", "PageDown", "PgDn"),
+    ("key", "Delete", "Del"),
+    *(("key", f"F{number}", f"F{number}") for number in range(1, 13)),
+)
+
+
+def panel(*, uploads: bool) -> str:
+    """The live screen with its toolbar, shared by the hub page and the static site."""
     keys = "".join(
         f'<button type="button" class="exec-button" data-keys="{html.escape(name, quote=True)}">{html.escape(label)}</button>'
-        for name, label in (
-            ("win", "Win"),
-            ("alt-tab", "Alt+Tab"),
-            ("ctrl-esc", "Ctrl+Esc"),
-            ("task-manager", "Ctrl+Shift+Esc"),
-            ("print-screen", "PrtScn"),
-        )
+        for name, label in KEY_MENU
+    )
+    special = "".join(
+        f'<button type="button" class="screen-key" data-{kind}="{code}"{pressed} disabled>{html.escape(label)}</button>'
+        for kind, code, label in SPECIAL_KEYS
+        for pressed in (' aria-pressed="false"' if kind == "mod" else "",)
     )
     pans = "".join(
         f'<button type="button" class="screen-pan" data-pan="{name}" aria-label="Pan {name}" title="Pan {name}" '
         f"hidden>{CHEVRON_ICON}</button>"
         for name in ("left", "right", "up", "down")
     )
+    upload_button = '<button type="button" id="screen-upload" class="exec-button" disabled>Upload…</button>\n'
+    upload_parts = """<div id="screen-drop" class="screen-overlay screen-drop" hidden>Drop files to upload them to the remote machine</div>
+<div id="screen-uploads" class="screen-uploads" hidden>
+<div class="screen-uploads-head"><b>Upload to the remote machine</b>
+<label class="exec-field">Destination folder<input id="screen-upload-folder" type="text" spellcheck="false" autocomplete="off"></label></div>
+<ul id="screen-upload-list"></ul>
+<div class="screen-uploads-actions"><button type="button" id="screen-upload-start" class="exec-button primary">Upload</button>
+<button type="button" id="screen-upload-close" class="exec-button">Close</button></div></div>
+"""
+    hint = (
+        "Click the screen to control it. Drop files here to upload them."
+        if uploads
+        else "Click or tap the screen to control it."
+    )
+    return f"""<div id="screen-panel" class="exec-terminal-panel screen-panel">
+<div id="screen-bar" class="exec-terminal-bar screen-bar"><div class="exec-terminal-title"><span class="exec-traffic"
+ aria-hidden="true"><i></i><i></i><i></i></span><span id="screen-session-label">Your next session starts here</span>
+<span id="screen-stats" class="screen-stats" aria-live="off"></span></div>
+<div class="screen-toolbar" role="toolbar" aria-label="Screen Control">
+<span id="screen-state" role="status">Ready</span>
+<select id="screen-display" class="screen-select" aria-label="Display" title="Display" disabled>
+<option value="">Primary display</option></select>
+<div class="screen-zoom" role="group" aria-label="Zoom">
+<button type="button" id="screen-zoom-out" class="exec-button" data-local aria-label="Zoom out" title="Zoom out" disabled>−</button>
+<button type="button" id="screen-zoom-level" class="exec-button" data-local aria-label="Zoom level" disabled>Fit</button>
+<button type="button" id="screen-zoom-in" class="exec-button" data-local aria-label="Zoom in" title="Zoom in" disabled>+</button></div>
+<button type="button" id="screen-minimap-toggle" class="exec-button" data-local aria-pressed="true"
+ title="Show or hide the minimap while you're zoomed in" disabled>{MAP_ICON}Minimap</button>
+<label class="screen-check"><input type="checkbox" id="screen-view-only"> View only</label>
+<button type="button" id="screen-touch-mode" class="exec-button" data-local aria-pressed="false" hidden>{TOUCH_ICON}<span>Touchpad</span></button>
+<button type="button" id="screen-soft-keyboard" class="exec-button" aria-pressed="false" title="Type on the remote machine" hidden disabled>{KEYBOARD_ICON}<span>Keyboard</span></button>
+<details class="screen-keys"><summary class="exec-button">Keys</summary><div class="screen-keys-menu">{keys}</div></details>
+<button type="button" id="screen-clipboard-send" class="exec-button" disabled title="Copy this computer's clipboard text to the remote machine">Send clipboard</button>
+<button type="button" id="screen-clipboard-get" class="exec-button" disabled title="Copy the remote clipboard text to this computer">Get clipboard</button>
+{upload_button if uploads else ""}<button type="button" id="screen-redraw" class="exec-button" disabled>Redraw</button>
+<button type="button" id="screen-autohide" class="exec-button" data-local aria-pressed="false" hidden>{PIN_ICON}<span>Hover to hide</span></button>
+<button type="button" id="screen-fullscreen" class="exec-button" disabled>{ENTER_FULL_ICON}{EXIT_FULL_ICON}<span>Full screen</span></button>
+<button type="button" id="screen-disconnect" class="exec-button" disabled>Disconnect</button></div></div>
+<div id="screen-stage" class="screen-stage">
+<div id="screen-viewport" class="screen-viewport"><div id="screen-content" class="screen-content">
+<canvas id="screen-canvas" width="1" height="1" aria-label="Remote screen" hidden></canvas></div></div>
+<div id="screen-cursor" class="screen-cursor" hidden><svg viewBox="0 0 16 22" aria-hidden="true">
+<path d="M1 1v17l4.5-4.2 3 6.7 3-1.4-3-6.5H15Z" fill="#fff" stroke="#111" stroke-width="1.3" stroke-linejoin="round"/></svg></div>
+<textarea id="screen-keyboard" class="screen-keyboard" aria-label="Remote keyboard" autocomplete="off"
+autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1"></textarea>
+{pans}
+<div id="screen-minimap" class="screen-minimap" role="group" aria-label="Minimap" hidden>
+<div class="screen-minimap-frame"><canvas id="screen-minimap-canvas" width="1" height="1" aria-hidden="true"></canvas>
+<div id="screen-minimap-view" class="screen-minimap-view"></div>
+<i id="screen-minimap-cursor" class="screen-minimap-cursor" title="Remote pointer" hidden></i></div>
+<button type="button" id="screen-minimap-hide" class="screen-minimap-hide" data-local aria-label="Hide minimap"
+ title="Hide minimap">×</button></div>
+<div id="screen-zoom-hud" class="screen-zoom-hud" aria-hidden="true"></div>
+<div id="screen-placeholder" class="screen-placeholder"><div>{SCREEN_ICON}<p>Connect to a screen-capable listener to see its displays.</p>
+<p class="fine">{hint}</p></div></div>
+<div id="screen-locked" class="screen-overlay" hidden>The remote desktop is locked or showing a secure screen.</div>
+{upload_parts if uploads else ""}<div id="screen-toast" class="screen-toast" role="status" hidden></div>
+</div>
+<div id="screen-soft-keys" class="screen-soft-keys" role="toolbar" aria-label="Special keys" hidden>{special}</div>
+<div class="exec-terminal-foot"><span id="screen-geometry">No display</span>
+<span id="screen-focus">Click the screen to send mouse and keyboard input. Zoom with − and +; drag the minimap or use
+the arrows to pan.</span>
+<span id="screen-clipboard-note"></span></div>
+<button type="button" id="screen-bar-handle" class="screen-bar-handle" aria-label="Show the toolbar" title="Show the toolbar"
+ hidden></button>
+</div>"""
+
+
+def workspace(service: Any, report: dict[str, Any], selected: str) -> str:
+    data = html.escape(json.dumps(screen_targets(service, report), ensure_ascii=True), quote=True)
     return f"""
 <section id="screen-control" data-target="{html.escape(selected, quote=True)}" data-state="idle" data-zoom="fit">
 <div id="screen-data" hidden data-targets="{data}"></div>
@@ -100,63 +203,7 @@ def workspace(service: Any, report: dict[str, Any], selected: str) -> str:
 <p class="fine">Your clicks run without a lease. On a leased group, Connect shows a heads-up; it never acquires,
 renews, or takes over someone else's lease. The person at the machine sees a banner and can stop the session.</p>
 <div id="screen-message" role="alert" hidden></div>
-<div id="screen-panel" class="exec-terminal-panel screen-panel">
-<div id="screen-bar" class="exec-terminal-bar screen-bar"><div class="exec-terminal-title"><span class="exec-traffic"
- aria-hidden="true"><i></i><i></i><i></i></span><span id="screen-session-label">Your next session starts here</span>
-<span id="screen-stats" class="screen-stats" aria-live="off"></span></div>
-<div class="screen-toolbar" role="toolbar" aria-label="Screen Control">
-<span id="screen-state" role="status">Ready</span>
-<select id="screen-display" class="screen-select" aria-label="Display" title="Display" disabled>
-<option value="">Primary display</option></select>
-<div class="screen-zoom" role="group" aria-label="Zoom">
-<button type="button" id="screen-zoom-out" class="exec-button" data-local aria-label="Zoom out" title="Zoom out" disabled>−</button>
-<button type="button" id="screen-zoom-level" class="exec-button" data-local aria-label="Zoom level" disabled>Fit</button>
-<button type="button" id="screen-zoom-in" class="exec-button" data-local aria-label="Zoom in" title="Zoom in" disabled>+</button></div>
-<button type="button" id="screen-minimap-toggle" class="exec-button" data-local aria-pressed="true"
- title="Show or hide the minimap while you're zoomed in" disabled>{MAP_ICON}Minimap</button>
-<label class="screen-check"><input type="checkbox" id="screen-view-only"> View only</label>
-<details class="screen-keys"><summary class="exec-button">Keys</summary><div class="screen-keys-menu">{keys}</div></details>
-<button type="button" id="screen-clipboard-send" class="exec-button" disabled title="Copy this computer's clipboard text to the remote machine">Send clipboard</button>
-<button type="button" id="screen-clipboard-get" class="exec-button" disabled title="Copy the remote clipboard text to this computer">Get clipboard</button>
-<button type="button" id="screen-upload" class="exec-button" disabled>Upload…</button>
-<button type="button" id="screen-redraw" class="exec-button" disabled>Redraw</button>
-<button type="button" id="screen-autohide" class="exec-button" data-local aria-pressed="false" hidden>{PIN_ICON}<span>Hover to hide</span></button>
-<button type="button" id="screen-fullscreen" class="exec-button" disabled>{ENTER_FULL_ICON}{EXIT_FULL_ICON}<span>Full screen</span></button>
-<button type="button" id="screen-disconnect" class="exec-button" disabled>Disconnect</button></div></div>
-<div id="screen-stage" class="screen-stage">
-<div id="screen-viewport" class="screen-viewport"><div id="screen-content" class="screen-content">
-<canvas id="screen-canvas" width="1" height="1" aria-label="Remote screen" hidden></canvas></div></div>
-<div id="screen-cursor" class="screen-cursor" hidden><svg viewBox="0 0 16 22" aria-hidden="true">
-<path d="M1 1v17l4.5-4.2 3 6.7 3-1.4-3-6.5H15Z" fill="#fff" stroke="#111" stroke-width="1.3" stroke-linejoin="round"/></svg></div>
-<textarea id="screen-keyboard" class="screen-keyboard" aria-label="Remote keyboard" autocomplete="off"
-autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1"></textarea>
-{pans}
-<div id="screen-minimap" class="screen-minimap" role="group" aria-label="Minimap" hidden>
-<div class="screen-minimap-frame"><canvas id="screen-minimap-canvas" width="1" height="1" aria-hidden="true"></canvas>
-<div id="screen-minimap-view" class="screen-minimap-view"></div>
-<i id="screen-minimap-cursor" class="screen-minimap-cursor" title="Remote pointer" hidden></i></div>
-<button type="button" id="screen-minimap-hide" class="screen-minimap-hide" data-local aria-label="Hide minimap"
- title="Hide minimap">×</button></div>
-<div id="screen-zoom-hud" class="screen-zoom-hud" aria-hidden="true"></div>
-<div id="screen-placeholder" class="screen-placeholder"><div>{SCREEN_ICON}<p>Connect to a screen-capable listener to see its displays.</p>
-<p class="fine">Click the screen to control it. Drop files here to upload them.</p></div></div>
-<div id="screen-locked" class="screen-overlay" hidden>The remote desktop is locked or showing a secure screen.</div>
-<div id="screen-drop" class="screen-overlay screen-drop" hidden>Drop files to upload them to the remote machine</div>
-<div id="screen-uploads" class="screen-uploads" hidden>
-<div class="screen-uploads-head"><b>Upload to the remote machine</b>
-<label class="exec-field">Destination folder<input id="screen-upload-folder" type="text" spellcheck="false" autocomplete="off"></label></div>
-<ul id="screen-upload-list"></ul>
-<div class="screen-uploads-actions"><button type="button" id="screen-upload-start" class="exec-button primary">Upload</button>
-<button type="button" id="screen-upload-close" class="exec-button">Close</button></div></div>
-<div id="screen-toast" class="screen-toast" role="status" hidden></div>
-</div>
-<div class="exec-terminal-foot"><span id="screen-geometry">No display</span>
-<span id="screen-focus">Click the screen to send mouse and keyboard input. Zoom with − and +; drag the minimap or use
-the arrows to pan.</span>
-<span id="screen-clipboard-note"></span></div>
-<button type="button" id="screen-bar-handle" class="screen-bar-handle" aria-label="Show the toolbar" title="Show the toolbar"
- hidden></button>
-</div>
+{panel(uploads=True)}
 <input id="screen-file" type="file" multiple hidden>
 <div class="exec-bottom"><span>{SCREEN_ICON}Keys go to the remote machine while the screen has focus; system
 shortcuts like Win need Full screen or the Keys menu.</span>
@@ -260,17 +307,42 @@ background:var(--paper);box-shadow:0 18px 50px #000a}
 #screen-upload-list .choices{display:flex;gap:6px;margin-top:4px}
 #screen-upload-list .choices .exec-button{height:26px;font-size:10px}
 .screen-uploads-actions{display:flex;gap:8px;justify-content:flex-end}
+#screen-message{border:1px solid #dfc694;border-radius:8px;background:#fff9ed;color:#74521e;padding:12px 15px;font-size:12px;
+margin-bottom:15px}
+.screen-panel.maximized .screen-full-enter{display:none}.screen-panel.maximized .screen-full-exit{display:block}
 .screen-panel:fullscreen{width:100vw;height:100vh;border:0;border-radius:0;box-shadow:none}
-.screen-panel:fullscreen .exec-terminal-foot{display:none}
-.screen-panel.autohide .screen-bar{position:absolute;top:0;left:0;right:0;transform:translateY(calc(-100% - 4px));
-box-shadow:0 12px 32px #000a}
+.screen-panel.maximized{position:fixed;top:0;left:0;right:0;z-index:1000;width:auto;height:100vh;height:100dvh;margin:0;border:0;
+border-radius:0;box-shadow:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+html.screen-maximized,html.screen-maximized body{overflow:hidden;overscroll-behavior:none}
+.screen-panel:fullscreen .exec-terminal-foot,.screen-panel.maximized .exec-terminal-foot{display:none}
+.screen-panel.autohide .screen-bar{position:absolute;top:env(safe-area-inset-top,0);left:0;right:0;
+transform:translateY(calc(-100% - 4px - env(safe-area-inset-top,0px)));box-shadow:0 12px 32px #000a}
 .screen-panel.autohide.revealed .screen-bar{transform:none}
-.screen-bar-handle{position:absolute;top:0;left:calc(50% - 30px);z-index:19;width:60px;height:12px;padding:0;border:0;
-border-radius:0 0 9px 9px;background:#2c4651d9;cursor:pointer;opacity:.75}
+.screen-bar-handle{position:absolute;top:env(safe-area-inset-top,0);left:calc(50% - 30px);z-index:19;width:60px;height:12px;
+padding:0;border:0;border-radius:0 0 9px 9px;background:#2c4651d9;cursor:pointer;opacity:.75}
 .screen-bar-handle::after{content:"";display:block;width:24px;height:2px;margin:4px auto 0;border-radius:2px;background:#c6dcdd}
 .screen-bar-handle:hover{opacity:1}
+.screen-stage{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.screen-viewport{touch-action:none}
+.screen-soft-keys{display:flex;flex-shrink:0;gap:6px;overflow-x:auto;padding:7px 10px;background:#12212a;
+border-top:1px solid #243640;scrollbar-width:none;padding-bottom:max(7px,env(safe-area-inset-bottom))}
+.screen-soft-keys::-webkit-scrollbar{display:none}
+.screen-key{flex:0 0 auto;min-width:42px;height:36px;padding:0 11px;border:1px solid #36505a;border-radius:7px;
+background:#203640;color:#dbeeed;font:600 12px var(--sans);cursor:pointer;touch-action:manipulation}
+.screen-key[aria-pressed="true"]{background:#2f6f5a;border-color:#8ef0c8;color:#fff}
+.screen-key:disabled{opacity:.45;cursor:not-allowed}
 @media(prefers-reduced-motion:reduce){.screen-bar,.screen-pan,.screen-zoom-hud,.screen-minimap{transition:none}}
 @media(max-width:900px){.screen-stats{display:none}.screen-panel{height:72vh}}
+@media(max-width:760px){.screen-panel{height:calc(100svh - 32px);min-height:360px}
+.screen-bar{padding:6px 8px;row-gap:6px}.screen-bar .exec-terminal-title{flex-basis:100%;width:100%}
+.screen-toolbar{width:100%;flex-wrap:nowrap;justify-content:flex-start;overflow-x:auto;scrollbar-width:none;padding-bottom:1px}
+.screen-toolbar::-webkit-scrollbar{display:none}.screen-toolbar>*{flex-shrink:0}
+#screen-fullscreen{order:-3}#screen-soft-keyboard{order:-2}#screen-touch-mode{order:-1}#screen-state{order:-4}
+.exec-terminal-foot{display:none}}
+@media(pointer:coarse){.screen-keys{display:none}.screen-toolbar .exec-button,.screen-select,.screen-check{height:34px}
+.screen-pan{width:42px;height:42px}.screen-pan[data-pan="left"],.screen-pan[data-pan="right"]{top:calc(50% - 21px)}
+.screen-pan[data-pan="up"],.screen-pan[data-pan="down"]{left:calc(50% - 21px)}
+.screen-minimap-hide{opacity:1;pointer-events:auto;width:26px;height:22px;top:-25px}}
 """
 
 SCREEN_JS = _asset("screen_control.js")

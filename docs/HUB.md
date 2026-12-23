@@ -269,9 +269,9 @@ For development, `./scripts/check_hub_browser.sh` runs real Chromium and native 
 through a credential-free fake Relay transport on isolated port 7750. It exercises persistent
 state/cwd, prompts, completion, Ctrl+C, resize, capability gating, reload/navigation cleanup, local
 editing latency, multiline submission, lost acknowledgements, read failures, and CSP console errors.
-Chromium system libraries are required
-(`uv run --with playwright==1.64.1 python -m playwright install-deps chromium` on a new Linux host).
-This suite is also a PR CI gate. Native Windows tests cover the ConPTY adapter and packaging.
+Chromium and WebKit system libraries are required
+(`uv run --with playwright==1.64.1 python -m playwright install-deps chromium webkit` on a new Linux
+host). This suite is also a PR CI gate. Native Windows tests cover the ConPTY adapter and packaging.
 
 ## Screen Control
 
@@ -312,6 +312,11 @@ machine, optionally **View only**, and select **Connect**.
   PrtScn.
 - **No stuck keys.** Held keys and buttons are released on the remote machine when the screen loses
   focus, the tab is hidden, **View only** is turned on, or the session ends for any reason.
+- **Touch.** On a touch screen, **Touchpad** (the default) moves the remote pointer like a laptop
+  touchpad and **Direct touch** clicks where you touch; pinch zooms in both, and **Keyboard** opens
+  the on-screen keyboard with a row of special keys. See
+  [Phones and tablets](SITE.md#phones-and-tablets). The [Screen Control site](SITE.md) offers the
+  same page without a hub, from one Relay connection string.
 - **Clipboard.** **Send clipboard** and **Get clipboard** copy text either way, Ctrl+V pastes your
   clipboard text on the remote machine, and text copied there is copied to your clipboard while the
   page has focus. Up to 512 KiB of text.
@@ -401,9 +406,12 @@ three sessions at a time and a hub sixteen.
 
 Pillow is a Windows-only dependency, bundled into `privy.exe`. The banner is a native Win32 window,
 so no GUI toolkit is packaged. `./scripts/check_hub_browser.sh` runs `test_hub_screen_browser.py` in
-Chromium against a synthetic desktop. On Windows, `test_screen_windows.py` checks the scan-code
-table and captures every display; with `PRIVY_TEST_DESKTOP_INPUT=1` it also moves the real mouse to
-every corner of every display and round-trips the clipboard, restoring both afterwards.
+Chromium against a synthetic desktop, and `test_site_browser.py` runs the
+[Screen Control site](SITE.md) in Chromium and WebKit, on desktop and emulated phones, against a
+simulated Relay that hands each WebSocket to a real `ScreenManager`. On Windows,
+`test_screen_windows.py` checks the scan-code table and captures every display; with
+`PRIVY_TEST_DESKTOP_INPUT=1` it also moves the real mouse to every corner of every display and
+round-trips the clipboard, restoring both afterwards.
 
 ### Screen Control limitations
 
