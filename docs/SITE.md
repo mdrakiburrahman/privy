@@ -82,12 +82,12 @@ back. **Wake desktop** on that notice asks the listener to move its own session 
 with `tscon <session> /dest:console`. There the session keeps running, signed in and unlocked, and
 Windows App takes it back the next time it connects.
 
-- The page signs a two-minute token and sends one request to the listener through the Relay's HTTP
+- The page signs a five-minute token and sends one request to the listener through the Relay's HTTP
   endpoint, `https://<namespace>/<hybrid-connection>`.
 - Browsers can't read the listener's reply, so the command checks for itself. It acts only on the
   listener's own session, only when that session is disconnected, and only on a virtual machine.
-- The screen coming back is the confirmation. After 30 seconds without it, the page says what to do
-  instead.
+- The screen coming back is the confirmation. PowerShell can take most of a minute to start on a
+  disconnected session, so the page waits up to 90 seconds before it says what to do instead.
 - It is off in **View only**, because it changes the machine's state.
 
 Its limits:

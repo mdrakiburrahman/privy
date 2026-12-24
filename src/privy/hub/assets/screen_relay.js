@@ -87,8 +87,9 @@
   // console. The page can't read the listener's reply (it sends no CORS headers), so the command
   // checks for itself that this is safe, and the screen coming back is the confirmation. The
   // console starts small (1024×768 on Azure), so it then takes the console's largest display mode
-  // that fits the size Windows App had.
-  const WAKE_TIMEOUT_MS = 30000, WAKE_SAS_TTL_S = 120, WAKE_EXEC_TIMEOUT_S = 30;
+  // that fits the size Windows App had. PowerShell can take most of a minute just to start on a
+  // disconnected session, so the listener gets two minutes and the page waits ninety seconds.
+  const WAKE_TIMEOUT_MS = 90000, WAKE_SAS_TTL_S = 300, WAKE_EXEC_TIMEOUT_S = 120;
   const WAKE_COMMAND = String.raw`$ErrorActionPreference = 'Stop'
 $id = (Get-Process -Id $PID).SessionId
 if ($id -eq 0) { 'wake declined: the listener is not in a desktop session'; exit 3 }
@@ -165,10 +166,12 @@ if ($width -and ($width -ne $now.dmPelsWidth -or $height -ne $now.dmPelsHeight))
           "virtual machine, and it can't unlock a lock screen or sign anyone in. Connect with Windows App, sign in, " +
           "then try again.");
       }, WAKE_TIMEOUT_MS)};
-      show("waking", "Waking the desktop. It appears here as soon as it's ready…");
+      show("waking", "Waking the desktop. It appears here as soon as it's ready, which can take up to a minute…");
+      let sent = Infinity;
       try {
         const token = await signSas(target.namespace, target.entityPath, target.keyName, target.key,
           Math.floor(Date.now() / 1000) + WAKE_SAS_TTL_S);
+        sent = performance.now();
         await fetch(sendUrl(target.namespace, target.entityPath, token), {
           method: "POST", mode: "no-cors", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
           headers: {"Content-Type": "text/plain"},
@@ -176,7 +179,8 @@ if ($width -and ($width -ne $now.dmPelsWidth -or $height -ne $now.dmPelsHeight))
             action: "exec", protocol_version: 2})
         });
       } catch (error) {
-        if (waking !== attempt) return;
+        // A reply that fails long after sending is the Relay giving up on a slow listener, not a lost request.
+        if (waking !== attempt || performance.now() - sent > 5000) return;
         settle();
         show("failed", `Couldn't send the wake request: ${error.message || error}.`);
       }

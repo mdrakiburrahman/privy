@@ -489,10 +489,10 @@ def test_wake_desktop_is_offered_on_the_locked_notice_sends_one_guarded_request_
             assert (query["sb-hc-action"], query["sb-hc-id"]) == (["connect"], ["privy"])
             claims = signed_with_key(query["sb-hc-token"][0])
             assert urllib.parse.unquote(claims["sr"]) == f"http://{NAMESPACE}/{ENTITY}"
-            assert int(claims["se"]) <= time.time() + 130
+            assert int(claims["se"]) <= time.time() + 310
             assert request.headers["content-type"].startswith("text/plain")
             wanted = ExecRequest.from_json(request.post_data)
-            assert (wanted.kind, wanted.action, wanted.timeout_s) == ("powershell", "exec", 30)
+            assert (wanted.kind, wanted.action, wanted.timeout_s) == ("powershell", "exec", 120)
             for guard in (
                 "(Get-Process -Id $PID).SessionId",
                 "WTSQuerySessionInformationW([IntPtr]::Zero, $id, 8",
@@ -512,7 +512,10 @@ def test_wake_desktop_is_offered_on_the_locked_notice_sends_one_guarded_request_
             await wake.click()
             await page.click("#screen-wake-go")
             await async_api.expect(status).to_contain_text("Waking the desktop")
-            await page.clock.fast_forward(31_000)
+            # Past the 90 s wait in ping-sized steps, as real time would pass, so the link stays fresh.
+            for _ in range(6):
+                await page.clock.fast_forward(15_500)
+                await asyncio.sleep(0.3)
             await async_api.expect(status).to_contain_text("Connect with Windows App, sign in")
             await async_api.expect(wake).to_be_visible()
             assert len(sent) == 2
