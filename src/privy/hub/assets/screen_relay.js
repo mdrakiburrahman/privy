@@ -123,18 +123,28 @@ $before = Mode; [void][PrivyWake.Native]::EnumDisplaySettingsW([NullString]::Val
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $wide = if ($before.dmPelsWidth) { $before.dmPelsWidth } else { 1920 }; $tall = if ($before.dmPelsHeight) { $before.dmPelsHeight } else { 1080 }
 $now = Mode
-foreach ($wait in 1..20) {
+foreach ($wait in 1..40) {
   Start-Sleep -Milliseconds 250
   [void][PrivyWake.Native]::EnumDisplaySettingsW([NullString]::Value, -1, [ref]$now)
   if ($now.dmPelsWidth -ne $before.dmPelsWidth -or $now.dmPelsHeight -ne $before.dmPelsHeight) { break }
 }
-$width = 0; $height = 0; $mode = Mode
-for ($i = 0; [PrivyWake.Native]::EnumDisplaySettingsW([NullString]::Value, $i, [ref]$mode); $i++) {
-  if ($mode.dmBitsPerPel -ge 32 -and $mode.dmPelsWidth -le $wide -and $mode.dmPelsHeight -le $tall -and $mode.dmPelsWidth * $mode.dmPelsHeight -gt $width * $height) { $width = $mode.dmPelsWidth; $height = $mode.dmPelsHeight }
-}
-if ($width -and ($width -ne $now.dmPelsWidth -or $height -ne $now.dmPelsHeight)) {
-  $set = Mode; $set.dmPelsWidth = $width; $set.dmPelsHeight = $height; $set.dmFields = 0x180000
-  "wake: display $($width)x$($height), result " + [PrivyWake.Native]::ChangeDisplaySettingsExW([NullString]::Value, [ref]$set, [IntPtr]::Zero, 0, [IntPtr]::Zero)
+# Windows may still apply the console's default size after this, so keep the larger mode until it holds.
+$held = 0
+foreach ($check in 1..12) {
+  $width = 0; $height = 0; $mode = Mode
+  for ($i = 0; [PrivyWake.Native]::EnumDisplaySettingsW([NullString]::Value, $i, [ref]$mode); $i++) {
+    if ($mode.dmBitsPerPel -ge 32 -and $mode.dmPelsWidth -le $wide -and $mode.dmPelsHeight -le $tall -and $mode.dmPelsWidth * $mode.dmPelsHeight -gt $width * $height) { $width = $mode.dmPelsWidth; $height = $mode.dmPelsHeight }
+  }
+  if (-not $width) { break }
+  [void][PrivyWake.Native]::EnumDisplaySettingsW([NullString]::Value, -1, [ref]$now)
+  if ($now.dmPelsWidth -eq $width -and $now.dmPelsHeight -eq $height) {
+    if (++$held -ge 3) { "wake: display $($width)x$($height)"; break }
+  } else {
+    $held = 0
+    $set = Mode; $set.dmPelsWidth = $width; $set.dmPelsHeight = $height; $set.dmFields = 0x180000
+    "wake: display $($width)x$($height), result " + [PrivyWake.Native]::ChangeDisplaySettingsExW([NullString]::Value, [ref]$set, [IntPtr]::Zero, 0, [IntPtr]::Zero)
+  }
+  Start-Sleep -Milliseconds 1000
 }`;
 
   function wakeDesktop(core, connection) {
