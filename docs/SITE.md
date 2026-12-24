@@ -94,10 +94,13 @@ Its limits:
 
 - **Virtual machines only.** On a physical PC the unlocked desktop would appear on its monitor, so
   the command does nothing there.
-- It can't unlock a lock screen or sign anyone in, and a policy that locks idle sessions also locks
-  the console session.
-- The desktop takes the console's resolution, 1024×768 on Azure VMs, until Windows App connects
-  again.
+- It can't unlock a lock screen or sign anyone in.
+- The organization's idle lock still applies on the console. For example, an Intune device-lock
+  policy (`MaxInactivityTimeDeviceLock`) locks the desktop after that many idle minutes, and Wake
+  can't unlock it.
+- The console starts small (1024×768 on Azure VMs), so the command switches it to the console's
+  largest display mode that fits the size Windows App had: 1920×1080 on Azure VMs. Windows App
+  restores its own size when it connects again.
 - Dev Box still applies its stop-on-disconnect and hibernation settings.
 - After a restart there is no signed-in session to wake: sign in with Windows App first.
 

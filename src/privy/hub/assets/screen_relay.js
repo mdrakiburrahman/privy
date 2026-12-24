@@ -85,20 +85,56 @@
   // When Windows App disconnects from a VM, Windows stops drawing the session and Screen Control
   // only sees a secure screen. Wake asks the listener to move its own session onto the VM's
   // console. The page can't read the listener's reply (it sends no CORS headers), so the command
-  // checks for itself that this is safe, and the screen coming back is the confirmation.
+  // checks for itself that this is safe, and the screen coming back is the confirmation. The
+  // console starts small (1024×768 on Azure), so it then takes the console's largest display mode
+  // that fits the size Windows App had.
   const WAKE_TIMEOUT_MS = 30000, WAKE_SAS_TTL_S = 120, WAKE_EXEC_TIMEOUT_S = 30;
   const WAKE_COMMAND = String.raw`$ErrorActionPreference = 'Stop'
 $id = (Get-Process -Id $PID).SessionId
 if ($id -eq 0) { 'wake declined: the listener is not in a desktop session'; exit 3 }
-Add-Type -Namespace PrivyWake -Name Wts -MemberDefinition '[DllImport("wtsapi32.dll")] public static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes); [DllImport("wtsapi32.dll")] public static extern void WTSFreeMemory(IntPtr memory);'
+Add-Type -Namespace PrivyWake -Name Native -MemberDefinition @'
+[DllImport("wtsapi32.dll")] public static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+[DllImport("wtsapi32.dll")] public static extern void WTSFreeMemory(IntPtr memory);
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct DEVMODE {
+  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+  public short dmSpecVersion; public short dmDriverVersion; public short dmSize; public short dmDriverExtra; public int dmFields;
+  public int dmPositionX; public int dmPositionY; public int dmDisplayOrientation; public int dmDisplayFixedOutput;
+  public short dmColor; public short dmDuplex; public short dmYResolution; public short dmTTOption; public short dmCollate;
+  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+  public short dmLogPixels; public int dmBitsPerPel; public int dmPelsWidth; public int dmPelsHeight;
+  public int dmDisplayFlags; public int dmDisplayFrequency; public int dmICMMethod; public int dmICMIntent; public int dmMediaType;
+  public int dmDitherType; public int dmReserved1; public int dmReserved2; public int dmPanningWidth; public int dmPanningHeight;
+}
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool EnumDisplaySettingsW(string device, int mode, ref DEVMODE dm);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int ChangeDisplaySettingsExW(string device, ref DEVMODE dm, IntPtr hwnd, int flags, IntPtr param);
+'@
 $buffer = [IntPtr]::Zero; $bytes = 0
-if (-not [PrivyWake.Wts]::WTSQuerySessionInformationW([IntPtr]::Zero, $id, 8, [ref]$buffer, [ref]$bytes)) { 'wake declined: the session state is unknown'; exit 3 }
-$state = [Runtime.InteropServices.Marshal]::ReadInt32($buffer); [PrivyWake.Wts]::WTSFreeMemory($buffer)
+if (-not [PrivyWake.Native]::WTSQuerySessionInformationW([IntPtr]::Zero, $id, 8, [ref]$buffer, [ref]$bytes)) { 'wake declined: the session state is unknown'; exit 3 }
+$state = [Runtime.InteropServices.Marshal]::ReadInt32($buffer); [PrivyWake.Native]::WTSFreeMemory($buffer)
 if ($state -ne 4) { "wake declined: session $id is not disconnected"; exit 3 }
 $machine = Get-CimInstance Win32_ComputerSystem; $bios = Get-CimInstance Win32_BIOS
 if ("$($machine.Manufacturer) $($machine.Model) $($bios.SMBIOSBIOSVersion) $($bios.Version)" -notmatch 'Virtual Machine|VMware|VirtualBox|KVM|QEMU|Xen|HVM domU|Parallels|Google Compute Engine|Amazon EC2|Hyper-V|VRTUAL') { 'wake declined: not a virtual machine'; exit 3 }
+function Mode { $mode = New-Object PrivyWake.Native+DEVMODE; $mode.dmSize = [Runtime.InteropServices.Marshal]::SizeOf($mode); $mode }
+$before = Mode; [void][PrivyWake.Native]::EnumDisplaySettingsW([NullString]::Value, -1, [ref]$before)
 & "$env:SystemRoot\System32\tscon.exe" $id /dest:console
-"wake: tscon $id /dest:console exited $LASTEXITCODE"`;
+"wake: tscon $id /dest:console exited $LASTEXITCODE"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$wide = if ($before.dmPelsWidth) { $before.dmPelsWidth } else { 1920 }; $tall = if ($before.dmPelsHeight) { $before.dmPelsHeight } else { 1080 }
+$now = Mode
+foreach ($wait in 1..20) {
+  Start-Sleep -Milliseconds 250
+  [void][PrivyWake.Native]::EnumDisplaySettingsW([NullString]::Value, -1, [ref]$now)
+  if ($now.dmPelsWidth -ne $before.dmPelsWidth -or $now.dmPelsHeight -ne $before.dmPelsHeight) { break }
+}
+$width = 0; $height = 0; $mode = Mode
+for ($i = 0; [PrivyWake.Native]::EnumDisplaySettingsW([NullString]::Value, $i, [ref]$mode); $i++) {
+  if ($mode.dmBitsPerPel -ge 32 -and $mode.dmPelsWidth -le $wide -and $mode.dmPelsHeight -le $tall -and $mode.dmPelsWidth * $mode.dmPelsHeight -gt $width * $height) { $width = $mode.dmPelsWidth; $height = $mode.dmPelsHeight }
+}
+if ($width -and ($width -ne $now.dmPelsWidth -or $height -ne $now.dmPelsHeight)) {
+  $set = Mode; $set.dmPelsWidth = $width; $set.dmPelsHeight = $height; $set.dmFields = 0x180000
+  "wake: display $($width)x$($height), result " + [PrivyWake.Native]::ChangeDisplaySettingsExW([NullString]::Value, [ref]$set, [IntPtr]::Zero, 0, [IntPtr]::Zero)
+}`;
 
   function wakeDesktop(core, connection) {
     const button = document.getElementById("screen-wake"), notice = document.getElementById("screen-locked");
