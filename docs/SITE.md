@@ -47,9 +47,9 @@ session. See [Turn Screen Control on or off](HUB.md#turn-screen-control-on-or-of
   minutes, with Web Crypto (HMAC-SHA256, exactly as `privy` signs tokens), and opens
   `wss://<namespace>/$hc/<hybrid-connection>?sb-hc-action=connect&sb-hc-token=…` as a Relay sender.
 - It talks to nothing else. A Content Security Policy allows scripts, styles, and images only from
-  the site itself and network connections only to `wss://*.servicebus.windows.net`. There are no
-  third-party requests, the page refuses to run inside another site's frame, it is marked `noindex`,
-  and it sends no referrer.
+  the site itself and network connections only to `*.servicebus.windows.net`: the Relay WebSocket,
+  and the one request **Wake desktop** sends. There are no third-party requests, the page refuses to
+  run inside another site's frame, it is marked `noindex`, and it sends no referrer.
 - Anyone with the connection string can see and control that machine, and can run code as the
   listener's user. Treat it like a password. A policy with only the Send right is enough.
 
@@ -73,6 +73,36 @@ its **Stop** button ends the session.
   it without browser bars.
 
 The hub's Screen Control page has the same touch controls.
+
+## Wake a disconnected desktop
+
+When Windows App disconnects, Windows stops drawing that session, and Screen Control shows **The
+remote desktop is locked or showing a secure screen**. On a virtual machine the site can bring it
+back. **Wake desktop** on that notice asks the listener to move its own session onto the VM's
+console with `tscon <session> /dest:console`. There the session keeps running, signed in and
+unlocked, and Windows App takes it back the next time it connects.
+
+- The page signs a five-minute token and sends one request to the listener through the Relay's HTTP
+  endpoint, `https://<namespace>/<hybrid-connection>`.
+- Browsers can't read the listener's reply, so the command checks for itself. It acts only on the
+  listener's own session, only when that session is disconnected, and only on a virtual machine.
+- The screen coming back is the confirmation. PowerShell can take most of a minute to start on a
+  disconnected session, so the page waits up to 90 seconds before it says what to do instead.
+- It is off in **View only**, because it changes the machine's state.
+
+Its limits:
+
+- **Virtual machines only.** On a physical PC the unlocked desktop would appear on its monitor, so
+  the command does nothing there.
+- It can't unlock a lock screen or sign anyone in.
+- The organization's idle lock still applies on the console. For example, an Intune device-lock
+  policy (`MaxInactivityTimeDeviceLock`) locks the desktop after that many idle minutes, and Wake
+  can't unlock it.
+- The console starts small (1024×768 on Azure VMs), so the command switches it to the console's
+  largest display mode that fits the size Windows App had: 1920×1080 on Azure VMs. Windows App
+  restores its own size when it connects again.
+- Dev Box still applies its stop-on-disconnect and hibernation settings.
+- After a restart there is no signed-in session to wake: sign in with Windows App first.
 
 ## Differences from the hub page
 

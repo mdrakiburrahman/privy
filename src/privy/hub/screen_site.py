@@ -26,7 +26,7 @@ from privy.hub.screen_control import SCREEN_BASE_CSS, SCREEN_CSS, SCREEN_ICON, _
 #: allowed there, and screen_site.js refuses to run in a frame instead.
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; "
-    "connect-src wss://*.servicebus.windows.net; base-uri 'none'; form-action 'none'"
+    "connect-src wss://*.servicebus.windows.net https://*.servicebus.windows.net; base-uri 'none'; form-action 'none'"
 )
 BACKGROUND, GLYPH = (19, 44, 49), (142, 240, 200)
 THEME = "#132c31"
@@ -54,6 +54,11 @@ max(24px,env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left))}
 font:10px var(--mono)}
 .site-missing{max-width:520px;margin:18vh auto;padding:0 20px;text-align:center}
 .site-missing h1{font-size:24px;margin-bottom:10px}
+.screen-wake{display:grid;justify-items:center;gap:12px;max-width:460px}
+.screen-wake p{margin:0}.screen-wake [hidden]{display:none}
+.screen-wake-confirm{display:grid;justify-items:center;gap:12px;font:400 12px/1.55 var(--sans);color:#cfe0e6}
+.screen-wake-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
+.screen-wake-status{font:400 12px/1.5 var(--sans);color:#cfe0e6}.screen-wake-status:empty{display:none}
 @media(max-width:760px){.exec-heading{margin:0 0 16px}.exec-heading h1{font-size:24px}.exec-heading p{font-size:12px}
 .site-connect .exec-button.primary{flex:1 1 100%}.exec-badge{display:none}}
 """
@@ -126,7 +131,7 @@ rights on the listener's Hybrid Connection (in the Azure portal: the Relay names
 then Shared access policies). It stays in this browser: each connection signs a ten-minute token with it, and Remember
 on this device keeps it in this browser's storage until you clear the box.</p>
 <div id="screen-message" role="alert" hidden></div>
-{panel(uploads=False)}
+{panel(uploads=False, wake=True)}
 <div class="exec-bottom"><span>{SCREEN_ICON}Anyone with the connection string can see and control that machine:
 treat it like a password. The person at the machine sees a banner and can stop the session.</span>
 <span>Lock screen, UAC prompts, and Ctrl+Alt+Del are out of reach. Uploading files needs privy hub.</span></div>
