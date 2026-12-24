@@ -78,9 +78,9 @@ The hub's Screen Control page has the same touch controls.
 
 When Windows App disconnects, Windows stops drawing that session, and Screen Control shows **The
 remote desktop is locked or showing a secure screen**. On a virtual machine the site can bring it
-back. **Wake desktop** on that notice asks the listener to move its own session onto the VM's console
-with `tscon <session> /dest:console`. There the session keeps running, signed in and unlocked, and
-Windows App takes it back the next time it connects.
+back. **Wake desktop** on that notice asks the listener to move its own session onto the VM's
+console with `tscon <session> /dest:console`. There the session keeps running, signed in and
+unlocked, and Windows App takes it back the next time it connects.
 
 - The page signs a five-minute token and sends one request to the listener through the Relay's HTTP
   endpoint, `https://<namespace>/<hybrid-connection>`.
