@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from html.parser import HTMLParser
+from pathlib import Path
 
+import pytest
 from PIL import Image
 
+import privy.hub
 from privy.hub.screen_site import CSP, build_site
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 
 
 class Page(HTMLParser):
@@ -67,3 +73,22 @@ def test_site_is_self_contained_under_a_strict_policy_and_stamped(tmp_path):
     assert Image.open(tmp_path / "apple-touch-icon.png").size == (180, 180)
     stamp = json.loads((tmp_path / "version.json").read_text(encoding="utf-8"))
     assert (stamp["commit"], stamp["version"]) == (COMMIT, "9.9.9")
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="needs PowerShell")
+def test_wake_command_is_valid_powershell():
+    # The page can't read the listener's reply, so a command that doesn't parse would fail silently.
+    script = (Path(privy.hub.__file__).parent / "assets" / "screen_relay.js").read_text(encoding="utf-8")
+    command = re.search(r"WAKE_COMMAND = String\.raw`(.*?)`;", script, re.S).group(1)
+    parse = (
+        "$errors = $null; [void][System.Management.Automation.Language.Parser]::ParseInput("
+        "[Console]::In.ReadToEnd(), [ref]$null, [ref]$errors); $errors.Count"
+    )
+    result = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", parse],
+        input=command,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.stdout.strip() == "0", result.stdout + result.stderr

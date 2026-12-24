@@ -28,6 +28,7 @@ from screen_fakes import RecordingBanner, SyntheticDesktop, presses
 from privy import _relay
 from privy._wschannel import ChannelClosed
 from privy.hub.screen_site import build_site
+from privy.protocol import ExecRequest
 from privy.screen import Monitor, ScreenManager
 
 async_api = pytest.importorskip("playwright.async_api", reason="optional browser checks require playwright")
@@ -443,6 +444,78 @@ def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_ma
             await async_api.expect(page.locator("#screen-message")).to_contain_text("stopped the session")
             await page.wait_for_timeout(1500)
             assert len(relay.urls) == 2 and (await dataset(page))["state"] == "ended"
+            assert not w.errors
+
+    run(scenario())
+
+
+def test_wake_desktop_is_offered_on_the_locked_notice_sends_one_guarded_request_and_explains_a_timeout(site):
+    async def scenario():
+        async with workspace("chromium") as w:
+            page, desktop = w.page, w.desktop
+            sent = []
+
+            async def relay_http(route) -> None:
+                sent.append(route.request)
+                await route.fulfill(status=202, body="")
+
+            await page.route(f"https://{NAMESPACE}/**", relay_http)
+            await page.clock.install()
+            await connect(page, site)
+            wake, status = page.locator("#screen-wake"), page.locator("#screen-wake-status")
+            assert not await wake.is_visible()
+
+            desktop.available = False
+            await async_api.expect(wake).to_be_visible()
+            await page.check("#screen-view-only")
+            await async_api.expect(wake).to_be_disabled()
+            await async_api.expect(status).to_contain_text("View only is on")
+            await page.uncheck("#screen-view-only")
+            await wake.click()
+            await async_api.expect(page.locator("#screen-wake-confirm")).to_contain_text(
+                "only works on virtual machines"
+            )
+            await page.click("#screen-wake-go")
+            await async_api.expect(status).to_contain_text("Waking the desktop")
+            deadline = time.monotonic() + 5
+            while not sent:
+                assert time.monotonic() < deadline, "the page sent no wake request"
+                await asyncio.sleep(0.05)
+
+            request = sent[0]
+            url = urllib.parse.urlsplit(request.url)
+            query = urllib.parse.parse_qs(url.query)
+            assert (request.method, url.netloc, url.path) == ("POST", NAMESPACE, f"/{ENTITY}")
+            assert (query["sb-hc-action"], query["sb-hc-id"]) == (["connect"], ["privy"])
+            claims = signed_with_key(query["sb-hc-token"][0])
+            assert urllib.parse.unquote(claims["sr"]) == f"http://{NAMESPACE}/{ENTITY}"
+            assert int(claims["se"]) <= time.time() + 130
+            assert request.headers["content-type"].startswith("text/plain")
+            wanted = ExecRequest.from_json(request.post_data)
+            assert (wanted.kind, wanted.action, wanted.timeout_s) == ("powershell", "exec", 30)
+            for guard in (
+                "(Get-Process -Id $PID).SessionId",
+                "WTSQuerySessionInformationW([IntPtr]::Zero, $id, 8",
+                "if ($state -ne 4)",
+                "'Virtual Machine|",
+                'tscon.exe" $id /dest:console',
+            ):
+                assert guard in wanted.code
+
+            desktop.available = True
+            await page.wait_for_function(
+                "() => document.querySelector('#screen-control').dataset.wake === 'awake'"
+            )
+            await async_api.expect(page.locator("#screen-toast")).to_contain_text("Desktop awake")
+
+            desktop.available = False
+            await wake.click()
+            await page.click("#screen-wake-go")
+            await async_api.expect(status).to_contain_text("Waking the desktop")
+            await page.clock.fast_forward(31_000)
+            await async_api.expect(status).to_contain_text("Connect with Windows App, sign in")
+            await async_api.expect(wake).to_be_visible()
+            assert len(sent) == 2
             assert not w.errors
 
     run(scenario())

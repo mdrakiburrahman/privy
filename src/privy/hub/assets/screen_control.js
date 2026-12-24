@@ -1973,7 +1973,7 @@
 
   transport = relay
     ? window.PrivyScreenRelay.transport({
-      receive, reconnecting, resumed, resumeSettings, controls, message,
+      receive, reconnecting, resumed, resumeSettings, controls, message, toast,
       lost: (s, text) => ended(s, text),
       rtt: (s, ms) => { s.rtt = ms; },
       current: s => session === s && s.phase !== "closed"

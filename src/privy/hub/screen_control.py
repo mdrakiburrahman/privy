@@ -96,7 +96,7 @@ SPECIAL_KEYS = (
 )
 
 
-def panel(*, uploads: bool) -> str:
+def panel(*, uploads: bool, wake: bool = False) -> str:
     """The live screen with its toolbar, shared by the hub page and the static site."""
     keys = "".join(
         f'<button type="button" class="exec-button" data-keys="{html.escape(name, quote=True)}">{html.escape(label)}</button>'
@@ -126,6 +126,17 @@ def panel(*, uploads: bool) -> str:
         if uploads
         else "Click or tap the screen to control it."
     )
+    locked = "The remote desktop is locked or showing a secure screen."
+    if wake:
+        locked = f"""<div class="screen-wake"><p>{locked}</p>
+<button type="button" id="screen-wake" class="exec-button primary">Wake desktop</button>
+<div id="screen-wake-confirm" class="screen-wake-confirm" hidden><p>Wake desktop moves this Windows session onto the
+virtual machine's own console, so it keeps running and Screen Control can see and use it after Windows App
+disconnects. It only works on virtual machines, and it can't unlock a lock screen or sign anyone in. The console
+usually runs at a lower resolution until Windows App connects again.</p>
+<div class="screen-wake-actions"><button type="button" id="screen-wake-go" class="exec-button primary">Wake desktop</button>
+<button type="button" id="screen-wake-cancel" class="exec-button">Cancel</button></div></div>
+<p id="screen-wake-status" class="screen-wake-status" role="status"></p></div>"""
     return f"""<div id="screen-panel" class="exec-terminal-panel screen-panel">
 <div id="screen-bar" class="exec-terminal-bar screen-bar"><div class="exec-terminal-title"><span class="exec-traffic"
  aria-hidden="true"><i></i><i></i><i></i></span><span id="screen-session-label">Your next session starts here</span>
@@ -167,7 +178,7 @@ autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1"></textar
 <div id="screen-zoom-hud" class="screen-zoom-hud" aria-hidden="true"></div>
 <div id="screen-placeholder" class="screen-placeholder"><div>{SCREEN_ICON}<p>Connect to a screen-capable listener to see its displays.</p>
 <p class="fine">{hint}</p></div></div>
-<div id="screen-locked" class="screen-overlay" hidden>The remote desktop is locked or showing a secure screen.</div>
+<div id="screen-locked" class="screen-overlay" hidden>{locked}</div>
 {upload_parts if uploads else ""}<div id="screen-toast" class="screen-toast" role="status" hidden></div>
 </div>
 <div id="screen-soft-keys" class="screen-soft-keys" role="toolbar" aria-label="Special keys" hidden>{special}</div>

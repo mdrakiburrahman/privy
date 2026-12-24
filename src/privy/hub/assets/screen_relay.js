@@ -77,6 +77,96 @@
   // No sb-hc-id: with a caller-chosen id the Relay rejects the listener's accept as too late.
   const connectUrl = (namespace, entityPath, token) =>
     `wss://${namespace}/$hc/${entityPath}?sb-hc-action=connect&sb-hc-token=${encodeURIComponent(token)}`;
+  // privy._relay.create_http_send_url: where a request for the listener's HTTP side goes.
+  const sendUrl = (namespace, entityPath, token) =>
+    `https://${namespace}/${entityPath}?sb-hc-action=connect&sb-hc-id=privy&sb-hc-token=${encodeURIComponent(token)}`;
+
+  // ---- Wake desktop ----------------------------------------------------------------------------
+  // When Windows App disconnects from a VM, Windows stops drawing the session and Screen Control
+  // only sees a secure screen. Wake asks the listener to move its own session onto the VM's
+  // console. The page can't read the listener's reply (it sends no CORS headers), so the command
+  // checks for itself that this is safe, and the screen coming back is the confirmation.
+  const WAKE_TIMEOUT_MS = 30000, WAKE_SAS_TTL_S = 120, WAKE_EXEC_TIMEOUT_S = 30;
+  const WAKE_COMMAND = String.raw`$ErrorActionPreference = 'Stop'
+$id = (Get-Process -Id $PID).SessionId
+if ($id -eq 0) { 'wake declined: the listener is not in a desktop session'; exit 3 }
+Add-Type -Namespace PrivyWake -Name Wts -MemberDefinition '[DllImport("wtsapi32.dll")] public static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes); [DllImport("wtsapi32.dll")] public static extern void WTSFreeMemory(IntPtr memory);'
+$buffer = [IntPtr]::Zero; $bytes = 0
+if (-not [PrivyWake.Wts]::WTSQuerySessionInformationW([IntPtr]::Zero, $id, 8, [ref]$buffer, [ref]$bytes)) { 'wake declined: the session state is unknown'; exit 3 }
+$state = [Runtime.InteropServices.Marshal]::ReadInt32($buffer); [PrivyWake.Wts]::WTSFreeMemory($buffer)
+if ($state -ne 4) { "wake declined: session $id is not disconnected"; exit 3 }
+$machine = Get-CimInstance Win32_ComputerSystem; $bios = Get-CimInstance Win32_BIOS
+if ("$($machine.Manufacturer) $($machine.Model) $($bios.SMBIOSBIOSVersion) $($bios.Version)" -notmatch 'Virtual Machine|VMware|VirtualBox|KVM|QEMU|Xen|HVM domU|Parallels|Google Compute Engine|Amazon EC2|Hyper-V|VRTUAL') { 'wake declined: not a virtual machine'; exit 3 }
+& "$env:SystemRoot\System32\tscon.exe" $id /dest:console
+"wake: tscon $id /dest:console exited $LASTEXITCODE"`;
+
+  function wakeDesktop(core, connection) {
+    const button = document.getElementById("screen-wake"), notice = document.getElementById("screen-locked");
+    if (!button || !notice) return;
+    const root = document.getElementById("screen-control"), ask = document.getElementById("screen-wake-confirm");
+    const status = document.getElementById("screen-wake-status"), viewOnly = document.getElementById("screen-view-only");
+    let waking = null;
+    function show(step = root.dataset.wake || "", text) {
+      root.dataset.wake = step;
+      ask.hidden = step !== "confirm";
+      button.hidden = step === "confirm" || step === "waking";
+      button.disabled = viewOnly.checked;
+      button.title = viewOnly.checked ? "Turn off View only to wake the desktop: waking changes the machine's state." : "";
+      if (text !== undefined) status.textContent = text;
+      else if (!step) status.textContent = viewOnly.checked ? "View only is on. Turn it off to wake the desktop." : "";
+    }
+    function settle() {
+      clearTimeout(waking?.timer);
+      waking = null;
+    }
+    async function send() {
+      const target = connection();
+      if (!target || viewOnly.checked) return show("");
+      const attempt = waking = {at: performance.now(), timer: setTimeout(() => {
+        if (waking !== attempt) return;
+        settle();
+        show("timeout", "The desktop didn't come back. Wake works only for a session Windows App disconnected on a " +
+          "virtual machine, and it can't unlock a lock screen or sign anyone in. Connect with Windows App, sign in, " +
+          "then try again.");
+      }, WAKE_TIMEOUT_MS)};
+      show("waking", "Waking the desktop. It appears here as soon as it's ready…");
+      try {
+        const token = await signSas(target.namespace, target.entityPath, target.keyName, target.key,
+          Math.floor(Date.now() / 1000) + WAKE_SAS_TTL_S);
+        await fetch(sendUrl(target.namespace, target.entityPath, token), {
+          method: "POST", mode: "no-cors", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
+          headers: {"Content-Type": "text/plain"},
+          body: JSON.stringify({kind: "powershell", code: WAKE_COMMAND, mode: "subprocess", timeout_s: WAKE_EXEC_TIMEOUT_S,
+            action: "exec", protocol_version: 2})
+        });
+      } catch (error) {
+        if (waking !== attempt) return;
+        settle();
+        show("failed", `Couldn't send the wake request: ${error.message || error}.`);
+      }
+    }
+    button.addEventListener("click", () => { if (!viewOnly.checked) show("confirm", ""); });
+    document.getElementById("screen-wake-cancel").addEventListener("click", () => show(""));
+    document.getElementById("screen-wake-go").addEventListener("click", () => void send());
+    viewOnly.addEventListener("change", () => show(root.dataset.wake === "confirm" ? "" : undefined));
+    new MutationObserver(() => {
+      if (!notice.hidden) {
+        if (!waking && !["timeout", "failed"].includes(root.dataset.wake)) show("");
+        return;
+      }
+      if (waking && root.dataset.state === "live") {
+        const ms = Math.round(performance.now() - waking.at);
+        settle();
+        root.dataset.wakeMs = String(ms);
+        show("awake", "");
+        core.toast(`Desktop awake in ${(ms / 1000).toFixed(1)} s. It stays on the VM's console until Windows App connects again.`);
+      } else {
+        settle();
+        show("");
+      }
+    }).observe(notice, {attributes: true, attributeFilter: ["hidden"]});
+    show("");
+  }
   // What the banner on the remote machine calls this viewer, as in "web@iPhone".
   function device() {
     const agent = navigator.userAgent || "", platform = navigator.userAgentData?.platform || "";
@@ -330,6 +420,7 @@
     };
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") wake(); });
     window.addEventListener("online", wake);
+    wakeDesktop(core, () => live?.s.endpoint.connection);
 
     return {
       locked: ["screen-connection", "screen-remember"],
