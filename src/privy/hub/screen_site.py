@@ -44,6 +44,7 @@ max(24px,env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left))}
 .site-brand span{color:var(--muted);font-weight:500}
 .site-build{font:10px var(--mono);color:var(--faint)}
 .site-connect{margin-bottom:4px}
+.screen-panel.typing{position:fixed;inset:0;z-index:1000;height:100dvh;min-height:0;margin:0}
 .site-connection{flex:1 1 380px}
 .site-connection input{font:12px var(--mono)}
 .site-connection input[aria-invalid="true"]{border-color:var(--red);outline-color:var(--red)}

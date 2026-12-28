@@ -59,15 +59,17 @@ its **Stop** button ends the session.
 ## Phones and tablets
 
 - **Touchpad** (the default) uses the screen like a laptop touchpad: drag to move the pointer, tap
-  to click, tap twice to double-click, tap and then touch again and drag to drag, tap with two
-  fingers to right-click, and drag with two fingers to scroll.
+  to click, tap twice to double-click, tap and then touch again and drag to drag, hold or tap with
+  two fingers to right-click at the pointer, and drag with two fingers to scroll.
 - **Direct touch** clicks where you touch: hold to right-click, drag to drag, and drag with two
   fingers to scroll.
 - Pinch to zoom in either mode; the view follows the pointer while zoomed in. The minimap and the
   arrows pan too. In **View only**, one finger pans and a double tap zooms.
 - **Keyboard** opens the phone's keyboard and a row of special keys: Esc, Tab, arrows, Home, End,
   Page Up, Page Down, Delete, and F1 to F12. Ctrl, Alt, Shift, and Win stick to the next key, so
-  Ctrl then C sends Ctrl+C.
+  Ctrl then C sends Ctrl+C. The view temporarily zooms in on your last click (or the pointer if
+  you haven't clicked) above the keyboard. It can't follow a caret moved with Tab or arrow keys.
+  Pan or pinch to adjust the view; otherwise closing the keyboard restores the previous view.
 - **Full screen** fills the screen with the remote one. Where the browser has no full screen for
   pages (iPhone Safari), the page fills the window instead. Add the site to the home screen to open
   it without browser bars.
