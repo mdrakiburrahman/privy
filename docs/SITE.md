@@ -111,9 +111,12 @@ Its limits:
 ## Differences from the hub page
 
 The site has no machine list, leases, or file upload: uploading needs the hub's verified transfer
-jobs. It holds one Relay WebSocket per session. If the connection drops, or the listener stops
-hearing from a phone that slept, the page opens a new session with the same display, zoom, and
-settings.
+jobs. It holds one Relay WebSocket per session. The toolbar shows whether the page is connecting,
+waiting for the listener, or waiting for a picture. It tries up to three times at startup and up to
+six times after a dropped session, keeping the display, zoom, and settings. Input stays off until a
+picture arrives. A locked desktop waits for unlock rather than reconnecting. **Disconnect** cancels
+retries. A refusal, a full listener, or **Stop** at the machine ends the attempt; select **Connect**
+to start again.
 
 ## Build and deploy
 

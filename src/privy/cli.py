@@ -8,9 +8,11 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import shutil
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +82,42 @@ class _ArgumentParser(argparse.ArgumentParser):
                 title = f"FULL COMMAND HELP: {child.prog}"
                 text += f"\n\n{title}\n{'-' * len(title)}\n{child.format_help().rstrip()}"
         return text + "\n"
+
+
+class _ListenerConsole(logging.Handler):
+    """A paused Windows console must not hold up Relay accepts or screen updates."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lines: queue.Queue[str | None] = queue.Queue(maxsize=256)
+        self._dropped = 0
+        self._writer = threading.Thread(target=self._write, name="privy-console", daemon=True)
+        self._writer.start()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        line = redact_relay_secrets(self.format(record))
+        if self._dropped:
+            line = f"privy: skipped {self._dropped} log lines while console was busy\n{line}"
+        try:
+            self._lines.put_nowait(line)
+            self._dropped = 0
+        except queue.Full:
+            self._dropped += 1
+
+    def _write(self) -> None:
+        while (line := self._lines.get()) is not None:
+            try:
+                print(line, file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                return  # The console has been detached.
+
+    def close(self) -> None:
+        try:
+            self._lines.put(None, timeout=0.1)
+        except queue.Full:
+            pass
+        self._writer.join(timeout=0.5)
+        super().close()
 
 
 class _RelayRedactionFilter(logging.Filter):
@@ -1231,7 +1269,7 @@ def main(argv: list[str] | None = None) -> int:
         help_parser.print_help()
         return 2
 
-    _configure_logging(max(args.verbose, getattr(args, "verbose_sub", 0)))
+    _configure_logging(max(args.verbose, getattr(args, "verbose_sub", 0)), listener=args.func is _cmd_server)
 
     try:
         return args.func(args)
@@ -1248,17 +1286,19 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
-def _configure_logging(verbosity: int) -> None:
+def _configure_logging(verbosity: int, *, listener: bool = False) -> None:
     level = logging.WARNING
     if verbosity == 1:
         level = logging.INFO
     elif verbosity >= 2:
         level = logging.DEBUG
+    root = logging.getLogger()
+    asynchronous = listener and sys.platform == "win32" and not root.handlers
     logging.basicConfig(
         level=logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[_ListenerConsole()] if asynchronous else None,
     )
-    root = logging.getLogger()
     root.setLevel(logging.WARNING)
     for handler in root.handlers:
         if not any(isinstance(item, _RelayRedactionFilter) for item in handler.filters):

@@ -2,6 +2,7 @@ import io
 import json
 import logging
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ from privy.cli import (
     _configure_logging,
     _emit,
     _guard_packaged_server,
+    _ListenerConsole,
     _reexec_server,
     _RelayRedactionFilter,
     build_parser,
@@ -21,6 +23,27 @@ from privy.cli import (
 )
 from privy.client import ExecResult
 from privy.transfer import TransferResult
+
+
+def test_busy_console_never_blocks_listener_or_grows_without_bound(monkeypatch):
+    blocked, release = threading.Event(), threading.Event()
+
+    def write(*args, **kwargs):
+        blocked.set()
+        release.wait(5)
+
+    monkeypatch.setattr("privy.cli.print", write, raising=False)
+    handler = _ListenerConsole()
+    record = logging.makeLogRecord({"msg": "SCREEN ready"})
+    try:
+        handler.handle(record)
+        assert blocked.wait(1)
+        for _ in range(300):
+            handler.handle(record)
+        assert handler._dropped > 0
+    finally:
+        release.set()
+        handler.close()
 
 
 def _result(**overrides):

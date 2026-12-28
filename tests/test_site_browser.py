@@ -148,6 +148,7 @@ class FakeRelay:
         self.manager = manager
         self.urls: list[str] = []
         self.channels: list[RouteChannel] = []
+        self.failures: list[str] = []
 
     async def handle(self, route) -> None:
         self.urls.append(route.url)
@@ -155,6 +156,16 @@ class FakeRelay:
         self.channels.append(channel)
         route.on_message(channel.deliver)
         route.on_close(lambda code, reason: channel.finish("closed by peer"))
+        if self.failures:
+            fault = self.failures.pop(0)
+            if fault == "no_ready":
+                return
+            if fault == "no_picture":
+                send = channel.send
+                channel.send = lambda message: send(message) if isinstance(message, str) else None
+            else:
+                route.send(json.dumps({"type": "error", "code": fault, "message": fault}))
+                return
         threading.Thread(target=self.manager.serve, args=(channel,), daemon=True).start()
 
     async def drop(self) -> None:
@@ -408,6 +419,60 @@ def test_desktop_session_renders_switches_displays_types_and_keeps_view_only_and
             await page.wait_for_timeout(500)
             assert len(presses(desktop.events)) == count and ("key", "KeyN", True) not in desktop.events
             assert await page.evaluate("() => window.__csp") == [] and not w.errors
+
+    run(scenario())
+
+
+@pytest.mark.parametrize(("engine", "device"), [("chromium", "Pixel 7"), ("webkit", "iPhone 15")])
+def test_phone_retries_missing_ready_and_missing_picture_without_sending_blind_input(site, engine, device):
+    async def scenario():
+        async with workspace(engine, device=device) as w:
+            page, relay = w.page, w.relay
+            await page.clock.install()
+            relay.failures = ["no_ready", "no_picture"]
+            await page.goto(site)
+            await page.fill("#screen-connection", CONNECTION)
+            await page.press("#screen-connection", "Enter")
+            status = page.locator("#screen-state")
+            await async_api.expect(status).to_contain_text("Waiting for listener")
+            await page.clock.fast_forward(35_100)
+            await async_api.expect(status).to_contain_text("Waiting for picture")
+            await async_api.expect(page.locator("#screen-soft-keyboard")).to_be_disabled()
+            await touches_on_screen(page, [[(180, 320)]])
+            await page.clock.fast_forward(25_100)
+            await wait_frames(page, 1)
+            assert len(relay.channels) == 3
+            assert len({channel.hello()["session"] for channel in relay.channels}) == 1
+            assert relay.manager.active_sessions == 1
+            assert not presses(w.desktop.events)
+            await async_api.expect(page.locator("#screen-soft-keyboard")).to_be_enabled()
+            assert not w.errors
+
+    run(scenario())
+
+
+def test_startup_retries_are_bounded_and_stop_on_disconnect_or_refusal(site):
+    async def scenario():
+        async with workspace("chromium") as w:
+            page, relay = w.page, w.relay
+            await page.goto(site)
+            await page.fill("#screen-connection", CONNECTION)
+            for reason in ("capacity", "unavailable", "stopped_locally"):
+                relay.failures = [reason]
+                await page.click("#screen-connect")
+                await async_api.expect(page.locator("#screen-message")).to_have_text(reason)
+            assert len(relay.channels) == 3
+            relay.failures = ["startup_timeout"] * 3
+            await page.click("#screen-connect")
+            await async_api.expect(page.locator("#screen-message")).to_have_text("startup_timeout")
+            assert len(relay.channels) == 6
+            relay.failures = ["no_ready"]
+            await page.click("#screen-connect")
+            await async_api.expect(page.locator("#screen-state")).to_contain_text("Waiting for listener")
+            await page.click("#screen-disconnect")
+            await page.wait_for_timeout(800)
+            assert len(relay.channels) == 7 and (await dataset(page))["state"] == "idle"
+            assert not w.errors
 
     run(scenario())
 

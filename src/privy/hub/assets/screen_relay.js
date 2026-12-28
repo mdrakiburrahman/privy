@@ -14,6 +14,7 @@
   const SAS_TTL_S = 600;
   const OPEN_TIMEOUT_MS = 20000, READY_TIMEOUT_MS = 35000, PING_MS = 15000, SILENCE_MS = 45000, INPUT_GAP_MS = 16;
   const RETRY_MS = [400, 1000, 2000, 4000, 8000, 8000];
+  const FIRST_FRAME_MS = 25000, STARTUP_ATTEMPTS = 3;
   const REMEMBER = "privy.screen.connection";
   const UNREACHABLE = "Couldn't reach the listener through Azure Relay. Check that it is online with Screen Control " +
     "on, and that the connection string is for its Hybrid Connection and has Send rights.";
@@ -276,7 +277,7 @@ foreach ($check in 1..12) {
     function link(s) {
       if (!links.has(s)) {
         links.set(s, {s, ws: null, started: false, queue: [], done: false, timers: [], lastInput: 0, lastMessage: 0,
-          wake: null, abort: null, reconnecting: false, recover: false});
+          wake: null, abort: null, reconnecting: false, attempts: 0, painted: false, firstTimer: null});
       }
       return links.get(s);
     }
@@ -293,6 +294,7 @@ foreach ($check in 1..12) {
       if (!window.crypto?.subtle) throw refusal("Open this page over HTTPS: signing Relay tokens needs a secure page.");
       const token = await signSas(connection.namespace, connection.entityPath, connection.keyName, connection.key,
         Math.floor(Date.now() / 1000) + SAS_TTL_S);
+      if (state.done || !core.current(state.s)) throw Object.assign(new Error("Disconnected."), {aborted: true});
       return new Promise((resolve, reject) => {
         let ws, opened = false, settled = false, timer = null;
         const settle = (error, ready) => {
@@ -318,6 +320,7 @@ foreach ($check in 1..12) {
         timer = setTimeout(() => settle(new Error(UNREACHABLE)), OPEN_TIMEOUT_MS);
         ws.onopen = () => {
           opened = true;
+          core.progress(state.s, `Waiting for listener (${state.attempts})…`);
           clearTimeout(timer);
           timer = setTimeout(() => settle(new Error("The listener did not start a screen session in time.")), READY_TIMEOUT_MS);
           ws.send(JSON.stringify({
@@ -332,12 +335,22 @@ foreach ($check in 1..12) {
           let message = null;
           try { message = JSON.parse(event.data); } catch {}
           if (message?.type === "ready") settle(null, message);
-          else if (message?.type === "error") {
-            settle(refusal(message.message || "The listener refused the screen session.", message.code));
+          else if (message?.type === "closed") {
+            settle(refusal(core.ending(message.reason), message.reason));
+          } else if (message?.type === "error") {
+            const text = message.message || "The listener refused the screen session.";
+            settle(["startup_timeout", "session_pending"].includes(message.code)
+              ? new Error(text) : refusal(text, message.code));
           }
         };
         ws.onerror = () => {};
-        ws.onclose = () => {
+        ws.onclose = event => {
+          if (event.code === 1008 || ["stopped_locally", "viewer_closed", "capacity", "listener_shutdown"].includes(event.reason)) {
+            const text = event.code === 1008 ? "The listener refused the connection." : core.ending(event.reason);
+            if (!settled) settle(refusal(text));
+            else if (ws === state.ws) core.lost(state.s, text);
+            return;
+          }
           if (!settled) {
             settle(new Error(opened ? "The listener closed the connection before the session started." : UNREACHABLE));
           } else {
@@ -356,10 +369,19 @@ foreach ($check in 1..12) {
           return;
         }
         if (message?.type === "closed") {
-          // The listener stopped hearing from this page (a phone asleep, a lost network): a new
-          // session picks up where this one left off.
-          if (message.reason === "viewer_lost") { state.recover = true; return; }
-          state.done = true;
+          if (message.reason === "viewer_lost" || message.reason === "first_frame_timeout" ||
+              (!state.painted && message.reason === "capture_failed")) {
+            silent(state);
+          } else {
+            core.lost(state.s, core.ending(message.reason));
+          }
+          return;
+        }
+        if (message?.type === "state" && !state.painted) {
+          if (message.desktop === "unavailable") {
+            clearTimeout(state.firstTimer);
+            core.progress(state.s, "Desktop locked");
+          } else if (message.desktop === "available") waitForPicture(state);
         }
       }
       const item = typeof data === "string" ? [1, data] : [2, new Uint8Array(data)];
@@ -370,6 +392,8 @@ foreach ($check in 1..12) {
       if (ws !== state.ws) return;
       stopTimers(state);
       state.ws = null;
+      state.started = false;
+      state.queue.length = 0;
       if (state.done || !core.current(state.s)) return;
       void reconnect(state);
     }
@@ -391,7 +415,16 @@ foreach ($check in 1..12) {
       }, 5000));
     }
     function stopTimers(state) {
+      clearTimeout(state.firstTimer);
       for (const timer of state.timers.splice(0)) clearInterval(timer);
+    }
+    function waitForPicture(state) {
+      core.progress(state.s, "Waiting for picture…");
+      clearTimeout(state.firstTimer);
+      const ws = state.ws;
+      state.firstTimer = setTimeout(() => {
+        if (state.ws === ws && !state.painted) silent(state);
+      }, FIRST_FRAME_MS);
     }
     function pause(state, ms) {
       return new Promise(resolve => {
@@ -406,8 +439,35 @@ foreach ($check in 1..12) {
     }
     function begin(state) {
       state.started = true;
-      for (const item of state.queue.splice(0)) core.receive(state.s, ...item);
+      state.painted = false;
       startTimers(state);
+      waitForPicture(state);
+      for (const item of state.queue.splice(0)) core.receive(state.s, ...item);
+    }
+    // A ready message alone doesn't reset the budget: a listener can keep responding
+    // to pings forever without capturing a single usable picture.
+    async function establish(state, settings) {
+      const limit = state.everPainted ? RETRY_MS.length : STARTUP_ATTEMPTS;
+      let failure = new Error("No screen picture arrived. Check the listener and connect again.");
+      while (state.attempts < limit) {
+        if (state.done || !core.current(state.s)) break;
+        if (state.attempts || state.reconnecting) {
+          core.progress(state.s, `Retrying ${state.attempts + 1}/${limit}…`);
+          const delay = RETRY_MS[state.reconnecting ? state.attempts : state.attempts - 1];
+          await pause(state, navigator.onLine === false ? 5000 : delay);
+          if (state.done || !core.current(state.s)) break;
+        }
+        state.attempts += 1;
+        core.progress(state.s, `Connecting ${state.attempts}/${limit}…`);
+        try {
+          return await dial(state, settings());
+        } catch (error) {
+          if (error.refused || error.aborted) throw error;
+          failure = error;
+        }
+      }
+      if (state.done || !core.current(state.s)) throw Object.assign(new Error("Disconnected."), {aborted: true});
+      throw failure;
     }
     async function reconnect(state) {
       if (state.reconnecting) return;
@@ -415,29 +475,12 @@ foreach ($check in 1..12) {
       state.started = false;
       core.reconnecting(state.s);
       try {
-        for (let attempt = 0; attempt < RETRY_MS.length;) {
-          await pause(state, state.recover && attempt === 0 ? 0 : RETRY_MS[attempt]);
-          if (state.done || !core.current(state.s)) return;
-          if (navigator.onLine === false) {
-            await pause(state, 5000);
-            continue;
-          }
-          attempt += 1;
-          try {
-            const ready = await dial(state, core.resumeSettings(state.s));
-            if (state.done || !core.current(state.s)) return;
-            state.recover = false;
-            core.resumed(state.s, ready);
-            begin(state);
-            return;
-          } catch (error) {
-            if (error.refused) {
-              core.lost(state.s, error.message);
-              return;
-            }
-          }
-        }
-        core.lost(state.s, "Lost the connection to the listener. Connect again.");
+        const ready = await establish(state, () => core.resumeSettings(state.s));
+        if (state.done || !core.current(state.s)) return;
+        core.resumed(state.s, ready);
+        begin(state);
+      } catch (error) {
+        if (!state.done && core.current(state.s)) core.lost(state.s, error.message);
       } finally {
         state.reconnecting = false;
       }
@@ -466,7 +509,7 @@ foreach ($check in 1..12) {
     const wake = () => {
       if (!live) return;
       if (live.wake) live.wake();
-      else if (live.ws && performance.now() - live.lastMessage > SILENCE_MS) silent(live);
+      else if (live.started && live.ws && performance.now() - live.lastMessage > SILENCE_MS) silent(live);
     };
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") wake(); });
     window.addEventListener("online", wake);
@@ -479,11 +522,19 @@ foreach ($check in 1..12) {
       async open(s, settings) {
         const state = link(s);
         live = state;
-        const ready = await dial(state, settings);
+        const ready = await establish(state, () => ({...settings, view_only: document.getElementById("screen-view-only").checked}));
         keep(remember.checked ? field.value : "");
         return ready;
       },
       start: s => begin(link(s)),
+      painted(s) {
+        const state = links.get(s);
+        if (!state?.started || state.painted || state.done) return;
+        state.painted = state.everPainted = true;
+        state.attempts = 0;
+        clearTimeout(state.firstTimer);
+        core.progress(s, null);
+      },
       input(s, body) {
         const state = links.get(s);
         if (!state?.started || !open(state.ws)) return Promise.resolve();

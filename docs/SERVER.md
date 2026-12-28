@@ -138,6 +138,14 @@ own Relay WebSocket and threads, so it never slows down jobs or file transfers. 
 three sessions at a time, releases any keys or buttons a viewer left pressed when a session ends,
 and ends sessions after 60 minutes without activity.
 
+At `-v`, Screen Control logs the Relay accept, hello and setup timings, when it queues `ready`, and
+when it queues the first frame. Queued does not mean the viewer received it. Display discovery has
+an eight-second deadline. A slow Windows Downloads lookup is optional; the viewer can connect
+without an upload destination. If capture produces no first frame within 20 seconds on an available,
+unpaused desktop, the listener releases the session. The Windows CLI queues console logging
+separately so a paused console cannot stall startup. If that queue fills it reports skipped lines
+when it resumes.
+
 ## Listener info
 
 A request body of `{"kind": "listener_info"}` returns the listener's host name, OS, user, working
