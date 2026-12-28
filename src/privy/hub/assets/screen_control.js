@@ -40,6 +40,8 @@
     listener_shutdown: "The listener shut down.",
     hub_shutdown: "The hub shut down.",
     capture_failed: "Screen capture failed on the remote machine.",
+    capacity: "The listener has no free screen capture workers.",
+    first_frame_timeout: "The listener could not capture the first picture in time.",
     viewer_closed: ""
   };
   // Zoom is in device pixels per remote pixel: 100% shows the remote screen's own pixels.
@@ -109,7 +111,7 @@
   }
   const active = s => s && (s.phase === "live" || s.phase === "reconnecting");
   const viewOnly = () => $("screen-view-only").checked;
-  const controlling = () => active(session) && !viewOnly();
+  const controlling = () => active(session) && !viewOnly() && (!relay || (session.phase === "live" && session.painted));
 
   function enable(id, on) {
     const node = $(id);
@@ -256,7 +258,7 @@
   // the remote machine before the Ctrl+V that pastes it.
   function send(event) {
     const s = session;
-    if (!active(s)) return;
+    if (!active(s) || (relay && (s.phase !== "live" || !s.painted))) return;
     const last = s.outbox[s.outbox.length - 1];
     if (event.t === "move" && last && last.event && last.event.t === "move") last.event = event;
     else s.outbox.push({event});
@@ -441,11 +443,12 @@
       transport.start(s);
     } catch (error) {
       if (session === s) {
+        transport.ended(s);
         session = null;
         setState("idle", "Ready");
         $("screen-session-label").textContent = "Your next session starts here";
+        if (!error.aborted) message(error.message);
       }
-      if (!error.aborted) message(error.message);
     }
   }
   // What a transport that reconnects by itself (the Relay one) asks for when it opens a new
@@ -461,6 +464,14 @@
     if (session !== s || s.phase === "closed") return;
     if (relay) endGesture();
     s.phase = "reconnecting";
+    s.painted = false;
+    s.generation = (s.generation ?? 0) + 1;
+    for (const item of s.outbox) item.reject?.(new Error("The connection was interrupted."));
+    s.outbox = [];
+    s.inbox = [];
+    s.ack = null;
+    s.pad = null;
+    if (s.paste) { clearTimeout(s.paste.timer); s.paste = null; }
     s.pressed.clear();
     s.buttons.clear();
     setState("reconnecting", "Reconnecting…");
@@ -584,6 +595,8 @@
     }
   }
   async function render(s, bytes) {
+    const generation = s.generation;
+    const current = () => session === s && s.phase !== "closed" && s.generation === generation;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const headerLength = view.getUint32(0);
     const header = JSON.parse(decoder.decode(bytes.subarray(4, 4 + headerLength)));
@@ -604,13 +617,17 @@
         return createImageBitmap(blob).then(bitmap => [x, y, bitmap]);
       });
       for (const [x, y, bitmap] of await Promise.all(tiles)) {
-        context.drawImage(bitmap, x, y);
+        if (current()) context.drawImage(bitmap, x, y);
         bitmap.close();
       }
     } finally {
-      if (header.final) acknowledge(s, header.seq);
+      if (header.final && current()) acknowledge(s, header.seq);
     }
-    if (!header.final) return;
+    if (!header.final || !current()) return;
+    if (relay && !s.painted) {
+      s.painted = true;
+      transport.painted(s);
+    }
     s.frames += 1;
     totalFrames += 1;
     root.dataset.frames = String(totalFrames);
@@ -2072,6 +2089,12 @@
   transport = relay
     ? window.PrivyScreenRelay.transport({
       receive, reconnecting, resumed, resumeSettings, controls, message, toast,
+      ending: reason => ENDINGS[reason] ?? "The listener ended the session.",
+      progress(s, text) {
+        if (s !== session) return;
+        if (text) $("screen-state").textContent = text;
+        else liveState();
+      },
       lost: (s, text) => ended(s, text),
       rtt: (s, ms) => { s.rtt = ms; },
       current: s => session === s && s.phase !== "closed"

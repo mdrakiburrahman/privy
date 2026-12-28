@@ -38,6 +38,8 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -55,6 +57,9 @@ MAX_SESSIONS = 3
 DEFAULT_IDLE_TTL_S = 3600.0
 HELLO_TIMEOUT_S = 20.0
 ACCEPT_TIMEOUT_S = 25.0
+DISPLAY_TIMEOUT_S = 8.0
+DOWNLOADS_TIMEOUT_S = 0.15
+FIRST_FRAME_TIMEOUT_S = 20.0
 MAX_PENDING_ACCEPTS = 8
 LIVENESS_TIMEOUT_S = 60.0
 HEARTBEAT_S = 15.0
@@ -248,7 +253,10 @@ def parse_hello(message: Any) -> tuple[dict[str, str | None], Settings]:
     if obj.get("protocol_version") != PROTOCOL_VERSION:
         raise ProtocolError("unsupported_version", f"this listener speaks screen protocol {PROTOCOL_VERSION}")
     viewer = obj.get("viewer") if isinstance(obj.get("viewer"), dict) else {}
-    return {"user": _clean(viewer.get("user")), "host": _clean(viewer.get("host"))}, parse_settings(obj)
+    identity = {"user": _clean(viewer.get("user")), "host": _clean(viewer.get("host"))}
+    if isinstance(obj.get("session"), str) and 0 < len(obj["session"]) <= 128:
+        identity["session"] = obj["session"]
+    return identity, parse_settings(obj)
 
 
 def parse_events(obj: dict[str, Any]) -> list[dict[str, Any]]:
@@ -561,7 +569,6 @@ class ScreenSession:
         channel: Any,
         viewer: dict[str, str | None],
         settings: Settings,
-        backend: Any,
         *,
         idle_ttl_s: float = DEFAULT_IDLE_TTL_S,
         clock: Callable[[], float] = time.monotonic,
@@ -571,12 +578,12 @@ class ScreenSession:
         self.started_at = time.time()
         self._manager = manager
         self._channel = channel
-        self._backend = backend
         self._idle_ttl_s = idle_ttl_s
         self._clock = clock
         self._cond = threading.Condition()
         self._settings = settings
-        self._displays = backend.monitors()
+        self._displays = manager.displays()
+        self._backend = manager._shared_backend()
         self._epoch = 0
         self._geo = self._geometry_locked(announce=False)
         self._ended = threading.Event()
@@ -600,6 +607,8 @@ class ScreenSession:
         self._encoder = TileEncoder()
         self.frames = 0
         self.first_frame_s: float | None = None
+        self._desktop_locked = False
+        self._first_deadline = math.inf
 
     # ---- public -----------------------------------------------------------------------------
 
@@ -619,9 +628,12 @@ class ScreenSession:
             self._ended.set()
             self._cond.notify_all()
 
-    def run(self) -> None:
-        """Serve the viewer until either side ends the session; always releases input."""
+    def _ready(self) -> None:
         geo = self._geo
+        started = self._clock()
+        downloads = self._manager.downloads()
+        if self._ended.is_set():
+            return
         self._send(
             {
                 "type": "ready",
@@ -635,7 +647,7 @@ class ScreenSession:
                 "width": geo.width,
                 "height": geo.height,
                 "settings": self._settings.describe(),
-                "downloads_dir": self._safe(self._backend.downloads_dir),
+                "downloads_dir": downloads,
                 "idle_ttl_s": self._idle_ttl_s,
                 "limits": {
                     "clipboard_bytes": MAX_CLIPBOARD_BYTES,
@@ -644,10 +656,23 @@ class ScreenSession:
                 },
             }
         )
-        self._clipboard_seq = self._safe(self._backend.clipboard_sequence)
-        capture = threading.Thread(target=self._capture_loop, name=f"privy-screen-{self.id[:8]}", daemon=True)
-        capture.start()
+        log.info("SCREEN ready queued %s metadata=%.3fs", short_id(self.id), self._clock() - started)
+
+    def run(self) -> None:
+        """Serve the viewer until either side ends the session; always releases input."""
+        capture = None
         try:
+            if self._ended.is_set():
+                return
+            self._ready()
+            if self._ended.is_set():
+                return
+            self._first_deadline = self._clock() + FIRST_FRAME_TIMEOUT_S
+            capture = threading.Thread(
+                target=self._capture_loop, name=f"privy-screen-{self.id[:8]}", daemon=True
+            )
+            capture.start()
+            self._clipboard_seq = self._safe(self._backend.clipboard_sequence)
             self._control_loop()
         except ChannelClosed:
             self.end("viewer_disconnected")
@@ -656,8 +681,9 @@ class ScreenSession:
             self.end("error")
         finally:
             self.end(self._end_reason or "closed")
-            capture.join(timeout=10)
             self._release_all()
+            if capture is not None and capture.is_alive():
+                capture.join(timeout=0.5)
             try:
                 self._send({"type": "closed", "reason": self._end_reason})
             except ChannelClosed:
@@ -678,6 +704,12 @@ class ScreenSession:
             if message is not None:
                 self._last_message = now
                 self._dispatch(message)
+            if self._paused or self._desktop_locked:
+                self._first_deadline = now + FIRST_FRAME_TIMEOUT_S
+            elif not self.frames and now >= self._first_deadline:
+                log.warning("SCREEN first frame timeout %s", short_id(self.id))
+                self.end("first_frame_timeout")
+                return
             if now - self._last_message > LIVENESS_TIMEOUT_S:
                 self.end("viewer_lost")
             elif now - self._last_activity > self._idle_ttl_s:
@@ -950,8 +982,14 @@ class ScreenSession:
     # ---- capture thread ---------------------------------------------------------------------
 
     def _capture_loop(self) -> None:
+        # A stuck native capture cannot be killed safely. Keep it charged against the
+        # worker limit even after the viewer and its input have been released.
+        if not self._manager.capture_slots.acquire(blocking=False):
+            self.end("capacity")
+            return
         last_change = -math.inf
-        next_displays = next_desktop = self._clock()
+        next_desktop = self._clock()
+        next_displays = next_desktop + DISPLAY_POLL_S
         desktop_ok = True
         capture_s = 0.0
         try:
@@ -965,8 +1003,11 @@ class ScreenSession:
                 if now >= next_desktop:
                     next_desktop = now + DESKTOP_POLL_S
                     available = self._safe(self._backend.desktop_available) is not False
+                    if self._ended.is_set():
+                        return
                     if available != desktop_ok:
                         desktop_ok = available
+                        self._desktop_locked = not available
                         self._send(
                             {
                                 "type": "state",
@@ -990,10 +1031,13 @@ class ScreenSession:
                         if self._geo.epoch != geo.epoch:
                             continue
                 started = self._clock()
+                if self._ended.is_set():
+                    return
                 try:
                     frame = self._backend.capture(geo.rect)
                 except DesktopUnavailable:
                     desktop_ok = False
+                    self._desktop_locked = True
                     next_desktop = self._clock() + DESKTOP_POLL_S
                     with self._cond:
                         self._keyframe = True
@@ -1006,6 +1050,8 @@ class ScreenSession:
                     )
                     continue
                 quality = QUALITIES[settings.quality]
+                if self._ended.is_set():
+                    return
                 with self._cond:
                     if self._geo.epoch != geo.epoch:
                         self._keyframe = True
@@ -1029,6 +1075,7 @@ class ScreenSession:
             self.end("capture_failed")
         finally:
             self._safe(self._backend.release_thread)
+            self._manager.capture_slots.release()
 
     def _wait_for_capture_locked(self, capture_s: float) -> bool:
         while True:
@@ -1072,7 +1119,7 @@ class ScreenSession:
             self._cond.notify_all()
 
     def _send_update(self, tiles: list[tuple[int, int, int, int, bytes]], geo: Geometry, key: bool) -> None:
-        if not tiles:
+        if not tiles or self._ended.is_set():
             return
         with self._cond:
             self._seq += 1
@@ -1094,6 +1141,7 @@ class ScreenSession:
         self.frames += 1
         if self.first_frame_s is None:
             self.first_frame_s = time.time() - self.started_at
+            log.info("SCREEN first frame queued %s elapsed=%.3fs", short_id(self.id), self.first_frame_s)
 
 
 def _current_user() -> str | None:
@@ -1120,6 +1168,12 @@ class ScreenManager:
         connect: Callable[..., Any] = websocket.create_connection,
     ) -> None:
         self._lock = threading.Lock()
+        self._backend_lock = threading.Lock()
+        self._lookups: dict[str, Future[Any]] = {}
+        self.capture_slots = threading.BoundedSemaphore(max_sessions)
+        self._viewers: set[str] = set()
+        self._stopped: dict[str, float] = {}
+        self._stop_generation = 0
         self._sessions: dict[str, ScreenSession] = {}
         self._reserved = 0
         self._accepting = 0
@@ -1160,7 +1214,7 @@ class ScreenManager:
         if not self.available:
             return None
         try:
-            displays = len(self._shared_backend().monitors())
+            displays = len(self.displays())
         except Exception as exc:  # noqa: BLE001 - e.g. the desktop went away
             log.debug("Screen Control display count unavailable: %s", exc)
             return None
@@ -1218,34 +1272,52 @@ class ScreenManager:
         log.info("SCREEN rejected an incoming connection: %s", description)
 
     def _accept(self, address: str) -> None:
+        started = time.monotonic()
         try:
             ws = self._connect(address, timeout=ACCEPT_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001
             log.warning(
-                "Accepting a Screen Control connection failed (%s: %s)",
+                "Accepting a Screen Control connection failed after %.3fs (%s: %s)",
+                time.monotonic() - started,
                 type(exc).__name__,
-                redact_relay_secrets(str(exc)),
+                "late accept"
+                if "accepted connection too late" in str(exc)
+                else redact_relay_secrets(str(exc)),
             )
             return
         finally:
             with self._lock:
                 self._accepting -= 1
-        self.serve(WebSocketChannel(ws, name="screen"))
+        self.serve(WebSocketChannel(ws, name="screen"), accept_s=time.monotonic() - started)
 
-    def serve(self, channel: Any) -> None:
+    def serve(self, channel: Any, *, accept_s: float = 0) -> None:
         """Run one session over an accepted channel until it ends (blocks the calling thread)."""
+        started = time.monotonic()
+        claimed = None
+        with self._lock:
+            generation = self._stop_generation
         try:
             try:
                 message = channel.recv(HELLO_TIMEOUT_S)
                 if message is None:
                     raise ProtocolError("bad_request", "no screen hello arrived in time")
                 viewer, settings = parse_hello(message)
+            except ChannelClosed:
+                log.info("SCREEN disconnected before hello after %.3fs", time.monotonic() - started)
+                return
             except ProtocolError as exc:
                 _send_error(channel, exc.code, str(exc))
                 return
+            hello_at = time.monotonic()
+            token = viewer.get("session")
             with self._lock:
+                self._stopped = {key: until for key, until in self._stopped.items() if until > hello_at}
                 if not self.available:
                     error = ("unavailable", "Screen Control is not available on this listener.")
+                elif generation != self._stop_generation or token in self._stopped:
+                    error = ("stopped_locally", "The person at the remote machine stopped the session.")
+                elif token and token in self._viewers:
+                    error = ("session_pending", "The previous connection is still closing.")
                 elif len(self._sessions) + self._reserved >= self._max_sessions:
                     error = (
                         "capacity",
@@ -1254,32 +1326,55 @@ class ScreenManager:
                 else:
                     error = None
                     self._reserved += 1
+                    if token:
+                        self._viewers.add(token)
+                        claimed = token
             if error is not None:
                 _send_error(channel, *error)
                 return
             try:
-                session = ScreenSession(
-                    self, channel, viewer, settings, self._shared_backend(), idle_ttl_s=self._idle_ttl_s
-                )
+                session = ScreenSession(self, channel, viewer, settings, idle_ttl_s=self._idle_ttl_s)
             except Exception as exc:  # noqa: BLE001 - e.g. no displays or no Pillow
                 with self._lock:
                     self._reserved -= 1
-                log.warning("Starting a screen session failed: %s: %s", type(exc).__name__, exc)
-                _send_error(channel, "unavailable", "The remote desktop cannot be captured right now.")
+                    stopped = self._closed or generation != self._stop_generation
+                if stopped:
+                    _send_error(
+                        channel, "stopped_locally", "The person at the remote machine stopped the session."
+                    )
+                    return
+                log.warning(
+                    "SCREEN setup failed after %.3fs (%s)", time.monotonic() - hello_at, type(exc).__name__
+                )
+                code = "startup_timeout" if isinstance(exc, FutureTimeout) else "unavailable"
+                _send_error(channel, code, "The remote desktop cannot be captured right now.")
                 return
             with self._lock:
                 self._reserved -= 1
-                self._sessions[session.id] = session
-            self._update_banner()
-            who = f"{viewer.get('user') or 'someone'}@{viewer.get('host') or 'unknown'}"
-            log.info(
-                "SCREEN open %s by %s (display %s, %s)",
-                short_id(session.id),
-                who,
-                settings.display if settings.display is not None else "primary",
-                "view only" if settings.view_only else "control",
-            )
+                stopped = self._closed or generation != self._stop_generation
+                if not stopped and not channel.closed:
+                    self._sessions[session.id] = session
+            if stopped:
+                _send_error(
+                    channel, "stopped_locally", "The person at the remote machine stopped the session."
+                )
+                return
             try:
+                if channel.closed:
+                    session.end("viewer_disconnected")
+                    return
+                self._update_banner()
+                who = f"{viewer.get('user') or 'someone'}@{viewer.get('host') or 'unknown'}"
+                log.info(
+                    "SCREEN open %s by %s (display %s, %s) accept=%.3fs hello=%.3fs setup=%.3fs",
+                    short_id(session.id),
+                    who,
+                    settings.display if settings.display is not None else "primary",
+                    "view only" if settings.view_only else "control",
+                    accept_s,
+                    hello_at - started,
+                    time.monotonic() - hello_at,
+                )
                 session.run()
             finally:
                 with self._lock:
@@ -1294,10 +1389,18 @@ class ScreenManager:
                     "n/a" if session.first_frame_s is None else f"{session.first_frame_s:.2f}s",
                 )
         finally:
+            if claimed:
+                with self._lock:
+                    self._viewers.discard(claimed)
             channel.close()
 
     def stop_all(self, reason: str) -> None:
         with self._lock:
+            self._stop_generation += 1
+            if reason == "stopped_locally":
+                # If the final close notice is lost, retries from that page must still
+                # respect Stop. An explicit Connect creates a fresh viewer token.
+                self._stopped.update(dict.fromkeys(self._viewers, time.monotonic() + 600))
             sessions = list(self._sessions.values())
         for session in sessions:
             session.end(reason)
@@ -1314,12 +1417,38 @@ class ScreenManager:
                 log.debug("Closing the screen banner failed", exc_info=True)
 
     def _shared_backend(self) -> Any:
-        with self._lock:
+        with self._backend_lock:
             if self._backend is None:
                 if self._backend_factory is None:
                     raise RuntimeError("Screen Control is not available")
                 self._backend = self._backend_factory()
             return self._backend
+
+    def _lookup(self, name: str, timeout: float) -> Any:
+        # Share a single outstanding native call per operation. A hung shell extension
+        # must not grow a new thread for each connection or hold the admission lock.
+        def resolve() -> None:
+            try:
+                result.set_result(getattr(self._shared_backend(), name)())
+            except Exception as exc:  # noqa: BLE001 - propagate backend failures to the caller
+                result.set_exception(exc)
+
+        with self._lock:
+            result = self._lookups.get(name)
+            if result is None or result.done():
+                result = self._lookups[name] = Future()
+                threading.Thread(target=resolve, name=f"privy-screen-{name}", daemon=True).start()
+        return result.result(timeout=timeout)
+
+    def displays(self) -> list[Monitor]:
+        return self._lookup("monitors", DISPLAY_TIMEOUT_S)
+
+    def downloads(self) -> str | None:
+        try:
+            return self._lookup("downloads_dir", DOWNLOADS_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 - an optional upload destination
+            log.warning("SCREEN optional Downloads lookup skipped (%s)", type(exc).__name__)
+            return None
 
     def _update_banner(self) -> None:
         with self._lock:

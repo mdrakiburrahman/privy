@@ -331,7 +331,7 @@ def test_manager_caps_sessions_and_the_banner_stop_button_ends_them():
         max_sessions=1,
     )
     assert manager.capabilities()["displays"] == 2
-    first = Viewer(manager, view_only=True)
+    first = Viewer(manager, view_only=True, session="viewer-1")
     assert first.ready["type"] == "ready"
     assert banners[0].texts[-1] == "ana@laptop is viewing this screen with privy"
     first.send(type="settings", view_only=False)
@@ -348,12 +348,80 @@ def test_manager_caps_sessions_and_the_banner_stop_button_ends_them():
     assert first.expect("closed")["reason"] == "stopped_locally"
     first.thread.join(5)
     assert banners[0].texts[-1] == ""
+    assert Viewer(manager, session="viewer-1").ready["code"] == "stopped_locally"
+    Viewer(manager, session="viewer-2").close()
     manager.close()
     assert banners[0].closed and manager.capabilities() is None
 
     disabled = ScreenManager(enabled=False)
     assert disabled.capabilities() is None
     assert Viewer(disabled).ready["code"] == "unavailable"
+
+
+def test_peer_gone_before_hello_or_during_ready_releases_admission(monkeypatch):
+    manager = ScreenManager(backend_factory=SyntheticDesktop, max_sessions=1)
+    peer, listener = MemoryChannel.pair()
+    peer.close()
+    manager.serve(listener)
+    peer, listener = MemoryChannel.pair()
+    peer.send(json.dumps(HELLO))
+
+    def drop_ready(message):
+        peer.close()
+        raise ChannelClosed("closed by peer (1000)")
+
+    monkeypatch.setattr(listener, "send", drop_ready)
+    manager.serve(listener)
+    assert manager.active_sessions == 0
+    Viewer(manager).close()
+
+
+def test_stalled_optional_folder_is_shared_and_does_not_delay_capture(monkeypatch):
+    desktop = SyntheticDesktop()
+    release = threading.Event()
+    calls = []
+
+    def stalled():
+        calls.append(1)
+        release.wait(5)
+
+    monkeypatch.setattr(desktop, "downloads_dir", stalled)
+    manager = ScreenManager(backend_factory=lambda: desktop)
+    try:
+        for _ in range(2):
+            viewer = Viewer(manager)
+            assert viewer.ready["downloads_dir"] is None and viewer.update(timeout=2)
+            viewer.close()
+        assert calls == [1]
+    finally:
+        release.set()
+
+
+def test_startup_and_capture_timeouts_release_capacity_without_duplicate_sessions(monkeypatch):
+    desktop = SyntheticDesktop()
+    release = threading.Event()
+    manager = ScreenManager(backend_factory=lambda: desktop, max_sessions=1)
+    monkeypatch.setattr("privy.screen.DISPLAY_TIMEOUT_S", 0.1)
+    monkeypatch.setattr("privy.screen.FIRST_FRAME_TIMEOUT_S", 0.3)
+    monitors = desktop.monitors
+    monkeypatch.setattr(desktop, "monitors", lambda: (release.wait(5), monitors())[1])
+    try:
+        assert Viewer(manager).ready["code"] == "startup_timeout"
+        assert manager.active_sessions == 0
+    finally:
+        release.set()
+    capture = desktop.capture
+    unblock = threading.Event()
+    monkeypatch.setattr(desktop, "capture", lambda rect: (unblock.wait(5), capture(rect))[1])
+    try:
+        viewer = Viewer(manager, session="page")
+        assert viewer.ready["type"] == "ready"
+        assert Viewer(manager, session="page").ready["code"] == "session_pending"
+        assert viewer.expect("closed", timeout=2)["reason"] == "first_frame_timeout"
+        viewer.thread.join(1)
+        assert manager.active_sessions == 0
+    finally:
+        unblock.set()
 
 
 class SlowDesktop(SyntheticDesktop):
