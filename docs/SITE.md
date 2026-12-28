@@ -58,6 +58,8 @@ its **Stop** button ends the session.
 
 ## Phones and tablets
 
+- **Right-click** and **Double-click** act at the remote pointer in either touch mode. Move the
+  pointer first, then tap the button beside the session name.
 - **Touchpad** (the default) uses the screen like a laptop touchpad: drag to move the pointer, tap
   to click, tap twice to double-click, tap and then touch again and drag to drag, hold or tap with
   two fingers to right-click at the pointer, and drag with two fingers to scroll.

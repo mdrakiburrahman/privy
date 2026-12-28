@@ -115,6 +115,15 @@
     const node = $(id);
     if (node) node.disabled = !on;
   }
+  function canClickPointer() {
+    return controlling() && session.phase === "live" &&
+      (!!session.pad || (session.cursor?.visible && session.cursor.epoch === session.epoch));
+  }
+  function pointerButtons() {
+    if (!relay) return;
+    enable("screen-right-click", canClickPointer());
+    enable("screen-double-click", canClickPointer());
+  }
   function controls() {
     const s = session, live = active(s);
     enable("screen-connect", !s && transport.ready());
@@ -125,6 +134,7 @@
     enable("screen-fullscreen", live || fullscreen());
     enable("screen-clipboard-send", live && !viewOnly());
     enable("screen-soft-keyboard", controlling());
+    pointerButtons();
     for (const button of root.querySelectorAll("[data-keys], [data-key], [data-mod]")) button.disabled = !controlling();
     const touchMode = $("screen-touch-mode");
     if (touchMode) {
@@ -893,6 +903,7 @@
     refreshView();
   }
   function placeCursor() {
+    pointerButtons();
     const s = session, data = s?.cursor;
     const local = controlling() && s.pointerInside;
     canvas.style.cursor = local && data?.visible ? data.shape || "default" : "";
@@ -1162,7 +1173,8 @@
   // it, tap to click, tap and then touch again and drag to drag, tap with two fingers to
   // right-click, and drag with two to scroll. Direct touch clicks where the finger is.
   // Hold to right-click in Direct touch or on the site's touchpad. Pinch zooms in both.
-  const TAP_MS = 260, TAP_SLOP = 9, DOUBLE_TAP_MS = 330, LONG_PRESS_MS = 550, PINCH_SLOP = 14, SCROLL_SLOP = 9;
+  const TAP_MS = 260, TAP_SLOP = 9, DOUBLE_TAP_MS = 330, LONG_PRESS_MS = relay ? 430 : 550, PINCH_SLOP = 14;
+  const CONTACT_SLOP = relay ? 15 : TAP_SLOP;
   const WHEEL_PER_PX = 2.4, FOLLOW_MARGIN = 0.12;
   const fingers = () => [...touches.values()];
   function midpoint() {
@@ -1222,6 +1234,14 @@
     send({t: "down", b: button, ...p});
     send({t: "up", b: button, ...p});
   }
+  function clickPointer(button, count) {
+    if (!canClickPointer() || touches.size || session.buttons.size) return;
+    lastTap = null;
+    const p = padPoint(session);
+    for (let i = 0; i < count; i++) clickAt(p, button);
+  }
+  $("screen-right-click")?.addEventListener("click", () => clickPointer("right", 1));
+  $("screen-double-click")?.addEventListener("click", () => clickPointer("left", 2));
   function toggleZoomAt(x, y) {
     if (view.zoom !== null) { setZoom(null, {x, y}); return; }
     const fit = fitZoom();
@@ -1251,7 +1271,7 @@
       viewport.scrollTop = gesture.top - (finger.y - finger.y0);
       return;
     }
-    if (gesture.long || (!gesture.moved && travel <= TAP_SLOP)) return;
+    if (gesture.long || (!gesture.moved && travel <= CONTACT_SLOP)) return;
     clearTimeout(gesture.timer);
     if (gesture.kind === "pad") {
       if (!gesture.moved) {
@@ -1283,7 +1303,7 @@
   }
   function endOne(finger, now, cancelled) {
     clearTimeout(gesture.timer);
-    const s = session, tap = !cancelled && !gesture.moved && now - finger.at < TAP_MS;
+    const s = session, tap = !cancelled && !gesture.long && !gesture.moved && now - finger.at < TAP_MS;
     const remember = () => { lastTap = {at: now, x: finger.x, y: finger.y}; };
     if (gesture.kind === "pan") {
       if (tap && gesture.tapped) { lastTap = null; toggleZoomAt(finger.x, finger.y); }
@@ -1311,11 +1331,12 @@
     }
   }
   function longPress() {
-    if (gesture?.fingers !== 1 || gesture.moved || touches.size !== 1 || !controlling() || session.phase !== "live") return;
+    if (gesture?.fingers !== 1 || gesture.long || gesture.moved || touches.size !== 1 || !controlling() || session.phase !== "live") return;
     if (gesture.kind === "direct" && !gesture.inside) return;
+    clearTimeout(gesture.timer);
     gesture.long = true;
     const finger = fingers()[0];
-    clickAt(gesture.kind === "pad" ? padPoint(session) : pointAt(finger.x, finger.y), "right");
+    clickAt(gesture.kind === "pad" ? padPoint(session) : pointAt(finger.x0, finger.y0), "right");
     navigator.vibrate?.(12);
   }
   // A second finger ends whatever the first one started, without leaving a button held.
@@ -1345,7 +1366,7 @@
     gesture.y = m.y;
     if (!gesture.kind) {
       if (Math.abs(m.d - gesture.d0) > PINCH_SLOP) gesture.kind = "pinch";
-      else if (Math.hypot(m.x - gesture.x0, m.y - gesture.y0) > SCROLL_SLOP) gesture.kind = controlling() ? "scroll" : "pinch";
+      else if (Math.hypot(m.x - gesture.x0, m.y - gesture.y0) > CONTACT_SLOP) gesture.kind = controlling() ? "scroll" : "pinch";
       else return;
     }
     if (gesture.kind === "pinch") {
@@ -1399,7 +1420,11 @@
     if (gesture.fingers === 2 && touches.size >= 2) moveTwo();
     else if (gesture.fingers === 1) moveOne(finger, dx, dy, dt);
   });
-  if (relay) viewport.addEventListener("contextmenu", event => event.preventDefault());
+  if (relay) viewport.addEventListener("contextmenu", event => {
+    event.preventDefault();
+    // Some phones recognize the hold and cancel the touch before our timer fires.
+    if (gesture?.kind === "direct" || gesture?.kind === "pad") longPress();
+  });
   for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
     viewport.addEventListener(name, event => {
       const finger = touches.get(event.pointerId);

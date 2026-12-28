@@ -584,6 +584,7 @@ def test_phone_touchpad_direct_touch_pinch_and_keyboard_on_a_pixel(site):
 
             await asyncio.sleep(0.45)
             await touch(cdp, "touchStart", middle, (middle[0] + 40, middle[1]))
+            await touch(cdp, "touchMove", (middle[0], middle[1] + 12), (middle[0] + 40, middle[1] + 12))
             await touch(cdp, "touchEnd")
             events = await events_until(
                 desktop, lambda events: any(e[:3] == ("button", "right", True) for e in events)
@@ -720,6 +721,89 @@ async def pinch(page, center: tuple[float, float], spread: float) -> None:
         page,
         [[(cx - 30 - spread * s, cy) for s in steps], [(cx + 30 + spread * s, cy) for s in steps]],
     )
+
+
+@pytest.mark.parametrize(("engine", "device"), [("chromium", "Pixel 7"), ("webkit", "iPhone 15")])
+def test_phone_pointer_buttons_stay_visible_and_click_without_stealing_focus(site, engine, device):
+    async def scenario():
+        async with workspace(engine, device=device, displays=[WIDE]) as w:
+            page, desktop = w.page, w.desktop
+            await page.set_viewport_size({"width": 320, "height": 720})
+            await connect(page, site, via="enter")
+            right = page.get_by_role("button", name="Right-click", exact=True)
+            double = page.get_by_role("button", name="Double-click", exact=True)
+            for button in (right, double):
+                await async_api.expect(button).to_be_enabled()
+                box = await button.bounding_box()
+                assert 0 <= box["x"] < box["x"] + box["width"] <= 320 and box["height"] >= 40
+            assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            await page.tap("#screen-soft-keyboard")
+            for direct in (False, True):
+                if direct:
+                    await page.tap("#screen-touch-mode")
+                before = await settled(desktop)
+                target = desktop.position
+                await right.tap()
+                await double.tap()
+                await settled(desktop)
+                buttons = [e for e in desktop.events[before:] if e[0] == "button"]
+                assert [(e[1], e[2]) for e in buttons] == [
+                    (button, down) for button in ("right", "left", "left") for down in (True, False)
+                ]
+                assert all(near(e[3], target, 2) for e in buttons)
+                assert await page.evaluate("document.activeElement.id") == "screen-keyboard"
+            await page.tap("[data-mod=ShiftLeft]")
+            await page.tap("[data-key=F10]")
+            events = await events_until(desktop, lambda events: ("key", "ShiftLeft", False) in events)
+            assert [e for e in events if e[0] == "key"][-4:] == [
+                ("key", "ShiftLeft", True),
+                ("key", "F10", True),
+                ("key", "F10", False),
+                ("key", "ShiftLeft", False),
+            ]
+            await page.locator("#screen-view-only").evaluate("e => e.click()")
+            for button in (right, double):
+                await async_api.expect(button).to_be_disabled()
+            await page.locator("#screen-view-only").evaluate("e => e.click()")
+            await page.locator("#screen-disconnect").evaluate("e => e.click()")
+            for button in (right, double):
+                await async_api.expect(button).to_be_disabled()
+            assert not w.errors
+
+    run(scenario())
+
+
+@pytest.mark.parametrize(("engine", "device"), [("chromium", "Pixel 7"), ("webkit", "iPhone 15")])
+def test_phone_hold_survives_finger_drift_and_native_menu_before_pointer_cancel(site, engine, device):
+    async def scenario():
+        async with workspace(engine, device=device, displays=[WIDE]) as w:
+            page, desktop = w.page, w.desktop
+            await connect(page, site, via="enter")
+            await async_api.expect(page.locator("#screen-cursor")).to_be_visible()
+            canvas = page.locator("#screen-canvas")
+            for direct in (False, True):
+                if direct:
+                    await page.tap("#screen-touch-mode")
+                x, y = await canvas_point(page, WIDE, 700, 450)
+                finger = {"pointerId": 7, "pointerType": "touch", "clientX": x, "clientY": y}
+                for native in (False, True):
+                    before = len(desktop.events)
+                    await canvas.dispatch_event("pointerdown", finger)
+                    if native:
+                        await asyncio.sleep(0.32)
+                        await canvas.dispatch_event("contextmenu", finger)
+                        await canvas.dispatch_event("pointercancel", finger)
+                    else:
+                        await canvas.dispatch_event("pointermove", {**finger, "clientX": x + 12})
+                        await asyncio.sleep(0.65)
+                        await canvas.dispatch_event("pointerup", finger)
+                    await settled(desktop)
+                    buttons = [e for e in desktop.events[before:] if e[0] == "button"]
+                    assert [(e[1], e[2]) for e in buttons] == [("right", True), ("right", False)]
+                    assert near(buttons[0][3], (700, 450) if direct else (100, 100), 5)
+            assert not w.errors
+
+    run(scenario())
 
 
 @pytest.mark.parametrize(("engine", "device"), [("chromium", "Pixel 7"), ("webkit", "iPhone 15")])

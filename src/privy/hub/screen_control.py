@@ -96,7 +96,7 @@ SPECIAL_KEYS = (
 )
 
 
-def panel(*, uploads: bool, wake: bool = False) -> str:
+def panel(*, uploads: bool, wake: bool = False, pointer_buttons: bool = False) -> str:
     """The live screen with its toolbar, shared by the hub page and the static site."""
     keys = "".join(
         f'<button type="button" class="exec-button" data-keys="{html.escape(name, quote=True)}">{html.escape(label)}</button>'
@@ -113,6 +113,9 @@ def panel(*, uploads: bool, wake: bool = False) -> str:
         for name in ("left", "right", "up", "down")
     )
     upload_button = '<button type="button" id="screen-upload" class="exec-button" disabled>Upload…</button>\n'
+    clicks = """<span class="screen-toolbar screen-clicks" role="group" aria-label="Remote pointer">
+<button type="button" id="screen-right-click" class="exec-button" data-local disabled title="Right-click at the remote pointer">Right-click</button>
+<button type="button" id="screen-double-click" class="exec-button" data-local disabled title="Double-click at the remote pointer">Double-click</button></span>"""
     upload_parts = """<div id="screen-drop" class="screen-overlay screen-drop" hidden>Drop files to upload them to the remote machine</div>
 <div id="screen-uploads" class="screen-uploads" hidden>
 <div class="screen-uploads-head"><b>Upload to the remote machine</b>
@@ -140,7 +143,7 @@ usually runs at a lower resolution until Windows App connects again.</p>
     return f"""<div id="screen-panel" class="exec-terminal-panel screen-panel">
 <div id="screen-bar" class="exec-terminal-bar screen-bar"><div class="exec-terminal-title"><span class="exec-traffic"
  aria-hidden="true"><i></i><i></i><i></i></span><span id="screen-session-label">Your next session starts here</span>
-<span id="screen-stats" class="screen-stats" aria-live="off"></span></div>
+<span id="screen-stats" class="screen-stats" aria-live="off"></span>{clicks if pointer_buttons else ""}</div>
 <div class="screen-toolbar" role="toolbar" aria-label="Screen Control">
 <span id="screen-state" role="status">Ready</span>
 <select id="screen-display" class="screen-select" aria-label="Display" title="Display" disabled>
