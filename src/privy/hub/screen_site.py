@@ -45,6 +45,8 @@ max(24px,env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left))}
 .site-build{font:10px var(--mono);color:var(--faint)}
 .site-connect{margin-bottom:4px}
 .screen-panel.typing{position:fixed;inset:0;z-index:1000;height:100dvh;min-height:0;margin:0}
+.screen-clicks{flex:none;width:auto;margin-left:auto;flex-wrap:nowrap}
+.screen-clicks .exec-button{height:40px;font-size:12px;touch-action:manipulation}
 .site-connection{flex:1 1 380px}
 .site-connection input{font:12px var(--mono)}
 .site-connection input[aria-invalid="true"]{border-color:var(--red);outline-color:var(--red)}
@@ -132,7 +134,7 @@ rights on the listener's Hybrid Connection (in the Azure portal: the Relay names
 then Shared access policies). It stays in this browser: each connection signs a ten-minute token with it, and Remember
 on this device keeps it in this browser's storage until you clear the box.</p>
 <div id="screen-message" role="alert" hidden></div>
-{panel(uploads=False, wake=True)}
+{panel(uploads=False, wake=True, pointer_buttons=True)}
 <div class="exec-bottom"><span>{SCREEN_ICON}Anyone with the connection string can see and control that machine:
 treat it like a password. The person at the machine sees a banner and can stop the session.</span>
 <span>Lock screen, UAC prompts, and Ctrl+Alt+Del are out of reach. Uploading files needs privy hub.</span></div>
