@@ -591,6 +591,24 @@ def test_phone_touchpad_direct_touch_pinch_and_keyboard_on_a_pixel(site):
             right = [e for e in events if e[:3] == ("button", "right", True)][-1]
             assert near(right[3], dragged, 4)
 
+            before = await settled(desktop)
+            await touch(cdp, "touchStart", middle)
+            await asyncio.sleep(0.7)
+            await touch(cdp, "touchEnd")
+            await settled(desktop)
+            buttons = [e for e in desktop.events[before:] if e[0] == "button"]
+            assert [(e[1], e[2]) for e in buttons] == [("right", True), ("right", False)]
+            assert near(buttons[0][3], dragged, 4)
+
+            before = len(desktop.events)
+            await touch(cdp, "touchStart", middle)
+            await touch(cdp, "touchCancel")
+            await touch(cdp, "touchStart", middle)
+            await touch(cdp, "touchMove", (middle[0] + 30, middle[1]))
+            await asyncio.sleep(0.7)
+            await touch(cdp, "touchEnd")
+            assert not any(e[0] == "button" for e in desktop.events[before:])
+
             fingers = [middle, (middle[0] + 40, middle[1])]
             await touch(cdp, "touchStart", *fingers)
             for step in range(1, 7):
@@ -630,7 +648,7 @@ def test_phone_touchpad_direct_touch_pinch_and_keyboard_on_a_pixel(site):
             await asyncio.sleep(0.8)
             await touch(cdp, "touchEnd")
             await events_until(
-                desktop, lambda events: sum(e[:3] == ("button", "right", True) for e in events) >= 2
+                desktop, lambda events: sum(e[:3] == ("button", "right", True) for e in events) >= 3
             )
 
             # Leaving full screen puts the page back where it was, with the remote screen in view.
@@ -702,6 +720,76 @@ async def pinch(page, center: tuple[float, float], spread: float) -> None:
         page,
         [[(cx - 30 - spread * s, cy) for s in steps], [(cx + 30 + spread * s, cy) for s in steps]],
     )
+
+
+@pytest.mark.parametrize(("engine", "device"), [("chromium", "Pixel 7"), ("webkit", "iPhone 15")])
+def test_phone_keyboard_keeps_remote_click_above_keys_and_respects_manual_zoom(site, engine, device):
+    async def resize(page, height, offset):
+        await page.evaluate(
+            """([height, offset]) => {
+              Object.defineProperties(visualViewport, {
+                height: {configurable: true, value: height || innerHeight},
+                offsetTop: {configurable: true, value: offset}
+              });
+              visualViewport.dispatchEvent(new Event("resize"));
+            }""",
+            [height, offset],
+        )
+
+    async def scenario():
+        async with workspace(engine, device=device, init_script=NO_ELEMENT_FULLSCREEN) as w:
+            page = w.page
+            await connect(page, site, via="enter")
+            await async_api.expect(page.locator("#screen-cursor")).to_be_visible()
+            await page.tap("#screen-soft-keyboard")
+            await resize(page, 410, 25)
+            px, py = await canvas_point(page, WIDE, 100, 100)
+            port = await page.locator("#screen-viewport").bounding_box()
+            assert port["x"] < px < port["x"] + port["width"]
+            assert port["y"] < py < port["y"] + port["height"]
+            await resize(page, 0, 0)
+            await page.tap("#screen-touch-mode")
+            target = (1350, 820)
+            await touches_on_screen(page, [[await canvas_point(page, WIDE, *target)]])
+            await events_until(w.desktop, lambda events: presses(events))
+            root = page.locator("#screen-control")
+            for maximized in (False, True):
+                if maximized:
+                    await page.tap("#screen-fullscreen")
+                await page.tap("#screen-soft-keyboard")
+                for height, offset in [(410, 35), (330, 55)]:
+                    await resize(page, height, offset)
+                    x, y = await canvas_point(page, WIDE, *target)
+                    row = await page.locator("#screen-soft-keys").bounding_box()
+                    port = await page.locator("#screen-viewport").bounding_box()
+                    assert port["x"] < x < port["x"] + port["width"]
+                    assert offset <= port["y"] < y < row["y"]
+                    assert row["y"] + row["height"] <= height + offset + 1
+                    assert (await page.locator("#screen-canvas").bounding_box())["width"] >= WIDE.width - 1
+                if not maximized:
+                    portrait = page.viewport_size
+                    await page.set_viewport_size({"width": 840, "height": 480})
+                    await resize(page, 280, 10)
+                    x, y = await canvas_point(page, WIDE, *target)
+                    port = await page.locator("#screen-viewport").bounding_box()
+                    assert port["x"] < x < port["x"] + port["width"]
+                    assert port["y"] < y < port["y"] + port["height"]
+                    await page.set_viewport_size(portrait)
+                    await resize(page, 0, 0)
+                    await async_api.expect(root).to_have_attribute("data-zoom", "fit")
+                else:
+                    await pinch(page, (180, 200), -12)
+                    manual = await root.get_attribute("data-zoom")
+                    await resize(page, 350, 20)
+                    await resize(page, 0, 0)
+                    assert await root.get_attribute("data-zoom") == manual != "fit"
+                await async_api.expect(page.locator("#screen-soft-keys")).to_be_hidden()
+            await page.tap("#screen-soft-keyboard")
+            await page.locator("#screen-disconnect").evaluate("button => button.click()")
+            await async_api.expect(page.locator("#screen-panel.typing")).to_have_count(0)
+            assert not w.errors
+
+    run(scenario())
 
 
 def test_iphone_taps_pinch_full_screen_fallback_and_keyboard_in_webkit(site):

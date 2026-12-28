@@ -59,6 +59,7 @@
   let minimapAt = 0, minimapTimer = null, revealed = false, revealTimer = null, hideTimer = null, hideDue = 0;
   let pageScroll = null;
   let gesture = null, lastTap = null, softKeys = false, lastPointer = "mouse";
+  let typingView = null;
   const touches = new Map(), sticky = new Set();
 
   function randomToken() {
@@ -146,7 +147,8 @@
       : coarse()
         ? (prefs.direct
           ? "Tap to click where you touch, hold to right-click, drag with two fingers to scroll, pinch to zoom."
-          : "Drag to move the pointer, tap to click, tap with two fingers to right-click, drag with two to scroll.")
+          : relay ? "Drag to move the pointer, tap to click, hold or tap with two fingers to right-click, drag with two to scroll."
+            : "Drag to move the pointer, tap to click, tap with two fingers to right-click, drag with two to scroll.")
         : "Click the screen to send mouse and keyboard input. Zoom with − and +; drag the minimap or use the arrows to pan.";
     refreshZoomControls();
   }
@@ -365,11 +367,17 @@
   }
   function applyGeometry(s, geometry) {
     const before = remoteRect(s);
+    const previousDisplay = s.display;
     s.epoch = geometry.epoch;
     s.display = geometry.display;
     if (geometry.displays) s.displays = geometry.displays;
     const after = remoteRect(s);
     const same = !!before && !!after && ["left", "top", "width", "height"].every(key => before[key] === after[key]);
+    if (relay && before && (!same || previousDisplay !== s.display)) {
+      s.lastClick = s.pad = null;
+      endGesture();
+      if (softKeys) showSoftKeys(false);
+    }
     // Until the sharper frame arrives, the previous picture is stretched rather than blanked.
     resizeCanvas(geometry.width, geometry.height, same);
     s.requested = {width: geometry.width, height: geometry.height};
@@ -441,6 +449,7 @@
   }
   function reconnecting(s) {
     if (session !== s || s.phase === "closed") return;
+    if (relay) endGesture();
     s.phase = "reconnecting";
     s.pressed.clear();
     s.buttons.clear();
@@ -682,6 +691,7 @@
   }
   const percent = level => `${Math.round(level * 100)}%`;
   function setZoom(level, anchor) {
+    if (typingView) typingView.manual = true;
     const rect = remoteRect();
     if (!active(session) || !rect || canvas.hidden) return;
     let next = level === null ? null : Math.min(MAX_ZOOM, level);
@@ -711,6 +721,7 @@
   // A pinch keeps the remote point that was under the fingers when they landed under their
   // midpoint as it moves, so zooming and panning happen together.
   function pinchZoom(level, fx, fy, x, y) {
+    if (typingView) typingView.manual = true;
     const rect = remoteRect();
     if (!active(session) || !rect || canvas.hidden) return;
     let next = Math.min(MAX_ZOOM, level);
@@ -795,6 +806,7 @@
     glide = requestAnimationFrame(step);
   }
   function panStep(direction) {
+    if (typingView) typingView.manual = true;
     const [dx, dy] = PAN[direction];
     glideTo(viewport.scrollLeft + dx * viewport.clientWidth * 0.45, viewport.scrollTop + dy * viewport.clientHeight * 0.45);
   }
@@ -967,20 +979,68 @@
     fitVisualViewport();
     chromeChanged();
   }
-  // With the software keyboard open, a maximized panel shrinks to the part of the window that
-  // is still visible, so the special keys stay above the keyboard.
+  // Keep the last click in remote fractions: the stream resolution changes when we zoom.
+  function rememberClick(p) {
+    if (relay) session.lastClick = {fx: (p.x + 0.5) / canvas.width, fy: (p.y + 0.5) / canvas.height};
+  }
+  function startTypingView() {
+    const box = canvasBox();
+    const p = session.cursor;
+    const target = session.lastClick ?? session.pad ?? (p?.visible && p.epoch === session.epoch
+      ? {fx: (p.x + 0.5) / canvas.width, fy: (p.y + 0.5) / canvas.height}
+      : {fx: 0.5, fy: 0.5});
+    typingView = {
+      zoom: view.zoom, scroll: window.scrollY,
+      fx: (viewport.scrollLeft + viewport.clientWidth / 2 - box.left) / box.width,
+      fy: (viewport.scrollTop + viewport.clientHeight / 2 - box.top) / box.height,
+      target
+    };
+    panel.classList.add("typing");
+  }
+  function endTypingView() {
+    const saved = typingView;
+    typingView = null;
+    panel.classList.remove("typing");
+    fitVisualViewport();
+    if (!fullscreen()) window.scrollTo(0, saved.scroll);
+    if (!saved.manual) {
+      view.zoom = saved.zoom;
+      layout();
+      centerOn(saved.fx, saved.fy, false);
+      syncStream(true);
+    }
+  }
   function fitVisualViewport() {
     const visual = window.visualViewport;
-    if (!panel.classList.contains("maximized") || !visual) {
+    if (typingView && visual) {
+      // Android Back can dismiss the keyboard without blurring the textarea.
+      if (window.innerHeight - visual.height > 100) typingView.occluded = true;
+      else if (typingView.occluded) { showSoftKeys(false); return; }
+    }
+    // Native fullscreen forces the panel to fill the layout viewport, even over inline styles.
+    const native = typingView && fullscreenElement() === panel && visual;
+    panel.style.paddingTop = native ? `${visual.offsetTop}px` : "";
+    panel.style.paddingBottom = native ? `${Math.max(0, innerHeight - visual.height - visual.offsetTop)}px` : "";
+    if (native || (!panel.classList.contains("maximized") && !typingView) || !visual) {
       panel.style.removeProperty("top");
       panel.style.removeProperty("height");
-      return;
+    } else {
+      panel.style.top = `${Math.round(visual.offsetTop)}px`;
+      panel.style.height = `${Math.round(visual.height)}px`;
     }
-    panel.style.top = `${Math.round(visual.offsetTop)}px`;
-    panel.style.height = `${Math.round(visual.height)}px`;
+    if (typingView && !typingView.manual) {
+      const size = `${viewport.clientWidth}x${viewport.clientHeight}`;
+      if (typingView.size === size) return;
+      typingView.size = size;
+      view.zoom = Math.max(typingView.zoom ?? 0, Math.min(MAX_ZOOM, ratio()));
+      layout();
+      centerOn(typingView.target.fx, typingView.target.fy, false);
+      syncStream(true);
+    }
   }
   function chromeChanged() {
     const full = fullscreen();
+    if (typingView) fitVisualViewport();
     if (!full) navigator.keyboard?.unlock?.();
     // Phones scroll the page to the top while the panel is full screen; put it back as it was.
     if (!full && pageScroll !== null) {
@@ -1023,6 +1083,7 @@
   function pressButton(event, down) {
     const s = session, button = BUTTONS[event.button];
     if (!button || s.buttons.has(button) === down) return;
+    if (down && button === "left") rememberClick(point(event));
     (down ? s.buttons.add : s.buttons.delete).call(s.buttons, button);
     send({t: down ? "down" : "up", b: button, ...point(event)});
   }
@@ -1099,8 +1160,8 @@
   // ---- touch ---------------------------------------------------------------------------------
   // Touchpad mode (the default) drives the remote pointer like a laptop touchpad: drag to move
   // it, tap to click, tap and then touch again and drag to drag, tap with two fingers to
-  // right-click, and drag with two to scroll. Direct touch clicks where the finger is and
-  // right-clicks on a long press. Pinch zooms in both; in View only, touches only pan and zoom.
+  // right-click, and drag with two to scroll. Direct touch clicks where the finger is.
+  // Hold to right-click in Direct touch or on the site's touchpad. Pinch zooms in both.
   const TAP_MS = 260, TAP_SLOP = 9, DOUBLE_TAP_MS = 330, LONG_PRESS_MS = 550, PINCH_SLOP = 14, SCROLL_SLOP = 9;
   const WHEEL_PER_PX = 2.4, FOLLOW_MARGIN = 0.12;
   const fingers = () => [...touches.values()];
@@ -1156,6 +1217,7 @@
     else if (y > port.bottom - my) viewport.scrollTop += y - (port.bottom - my);
   }
   function clickAt(p, button = "left") {
+    if (button === "left") rememberClick(p);
     send({t: "move", ...p});
     send({t: "down", b: button, ...p});
     send({t: "up", b: button, ...p});
@@ -1177,7 +1239,8 @@
         timer: setTimeout(longPress, LONG_PRESS_MS)
       };
     } else {
-      gesture = {fingers: 1, kind: "pad", moved: false, dragging: false, tapped};
+      gesture = {fingers: 1, kind: "pad", moved: false, dragging: false, tapped,
+        timer: relay ? setTimeout(longPress, LONG_PRESS_MS) : null};
     }
   }
   function moveOne(finger, dx, dy, dt) {
@@ -1188,7 +1251,8 @@
       viewport.scrollTop = gesture.top - (finger.y - finger.y0);
       return;
     }
-    if (!gesture.moved && travel <= TAP_SLOP) return;
+    if (gesture.long || (!gesture.moved && travel <= TAP_SLOP)) return;
+    clearTimeout(gesture.timer);
     if (gesture.kind === "pad") {
       if (!gesture.moved) {
         if (gesture.tapped) {
@@ -1206,8 +1270,7 @@
       movePad(s, dx, dy, dt);
       return;
     }
-    if (gesture.kind !== "direct" || gesture.long) return;
-    clearTimeout(gesture.timer);
+    if (gesture.kind !== "direct") return;
     if (!gesture.moved && gesture.inside) {
       const start = pointAt(finger.x0, finger.y0);
       send({t: "move", ...start});
@@ -1219,6 +1282,7 @@
     if (gesture.pressed) send({t: "move", ...pointAt(finger.x, finger.y)});
   }
   function endOne(finger, now, cancelled) {
+    clearTimeout(gesture.timer);
     const s = session, tap = !cancelled && !gesture.moved && now - finger.at < TAP_MS;
     const remember = () => { lastTap = {at: now, x: finger.x, y: finger.y}; };
     if (gesture.kind === "pan") {
@@ -1239,7 +1303,6 @@
       }
       return;
     }
-    clearTimeout(gesture.timer);
     if (gesture.pressed) {
       send({t: "up", b: "left", ...pointAt(finger.x, finger.y)});
       s.buttons.delete("left");
@@ -1248,11 +1311,11 @@
     }
   }
   function longPress() {
-    if (gesture?.kind !== "direct" || gesture.moved || touches.size !== 1 || !controlling()) return;
+    if (gesture?.fingers !== 1 || gesture.moved || touches.size !== 1 || !controlling() || session.phase !== "live") return;
+    if (gesture.kind === "direct" && !gesture.inside) return;
     gesture.long = true;
-    if (!gesture.inside) return;
     const finger = fingers()[0];
-    clickAt(pointAt(finger.x, finger.y), "right");
+    clickAt(gesture.kind === "pad" ? padPoint(session) : pointAt(finger.x, finger.y), "right");
     navigator.vibrate?.(12);
   }
   // A second finger ends whatever the first one started, without leaving a button held.
@@ -1267,7 +1330,9 @@
     }
   }
   function beginTwo(now) {
+    const held = gesture?.long;
     releaseOne();
+    if (held) { gesture = {fingers: 0}; return; }
     const m = midpoint(), box = canvas.getBoundingClientRect();
     gesture = {
       fingers: 2, kind: null, at: now, d0: m.d, x0: m.x, y0: m.y, x: m.x, y: m.y, zoom0: zoomLevel(),
@@ -1334,13 +1399,14 @@
     if (gesture.fingers === 2 && touches.size >= 2) moveTwo();
     else if (gesture.fingers === 1) moveOne(finger, dx, dy, dt);
   });
-  for (const name of ["pointerup", "pointercancel"]) {
+  if (relay) viewport.addEventListener("contextmenu", event => event.preventDefault());
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
     viewport.addEventListener(name, event => {
       const finger = touches.get(event.pointerId);
       if (!finger) return;
       touches.delete(event.pointerId);
       if (gesture && active(session)) {
-        const now = performance.now(), cancelled = name === "pointercancel";
+        const now = performance.now(), cancelled = name !== "pointerup";
         if (gesture.fingers === 2 && touches.size === 1) endTwo(now, cancelled);
         else if (gesture.fingers === 1) endOne(finger, now, cancelled);
       }
@@ -1369,6 +1435,7 @@
     if (Object.keys(update).length) send({t: "locks", ...update});
   }
   function releaseRemote() {
+    if (relay) endGesture();
     const s = session;
     if (!active(s)) return;
     if (s.paste) { clearTimeout(s.paste.timer); s.paste = null; }
@@ -1427,6 +1494,7 @@
     for (const button of panel.querySelectorAll("[data-mod]")) button.setAttribute("aria-pressed", "false");
   }
   function showSoftKeys(on) {
+    if (on && relay && touchCapable && !typingView) startTypingView();
     softKeys = on;
     const row = $("screen-soft-keys");
     if (row) row.hidden = !on;
@@ -1435,10 +1503,12 @@
     if (on) {
       resetKeyboard();
       focusKeyboard();
+      if (typingView) fitVisualViewport();
     } else {
       clearSticky();
       if (document.activeElement === keyboard) keyboard.blur();
       keyboard.value = "";
+      if (typingView) endTypingView();
     }
     requestResize();
   }
@@ -1794,7 +1864,8 @@
     controls();
     toast(prefs.direct
       ? "Direct touch: tap where you want to click; hold to right-click."
-      : "Touchpad: drag to move the pointer; tap to click; tap with two fingers to right-click.");
+      : relay ? "Touchpad: drag to move the pointer; tap to click; hold or tap with two fingers to right-click."
+        : "Touchpad: drag to move the pointer; tap to click; tap with two fingers to right-click.");
   });
   $("screen-soft-keyboard")?.addEventListener("click", () => {
     if (!controlling()) return;
@@ -1833,6 +1904,7 @@
   for (const button of stage.querySelectorAll(".screen-pan")) {
     button.addEventListener("pointerdown", event => {
       if (event.button !== 0) return;
+      if (typingView) typingView.manual = true;
       event.preventDefault();
       try { button.setPointerCapture(event.pointerId); } catch {}
       stopMotion();
@@ -1849,6 +1921,7 @@
   window.addEventListener("pointerup", () => endHold(false));
   minimap.addEventListener("pointerdown", event => {
     if (event.button !== 0 || event.target.closest("#screen-minimap-hide")) return;
+    if (typingView) typingView.manual = true;
     event.preventDefault();
     try { minimap.setPointerCapture(event.pointerId); } catch {}
     const frame = minimapCanvas.getBoundingClientRect(), shown = minimapView.getBoundingClientRect();
