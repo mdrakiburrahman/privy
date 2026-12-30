@@ -131,6 +131,7 @@
     enable("screen-connect", !s && transport.ready());
     enable("screen-disconnect", !!s);
     for (const id of transport.locked) enable(id, !s);
+    transport.updateSaved?.(!!s);
     enable("screen-display", live);
     transport.updateResolution?.();
     for (const id of ["screen-redraw", "screen-clipboard-get", "screen-upload", "screen-minimap-toggle"]) enable(id, live);
@@ -681,8 +682,8 @@
             if (s.painted && !viewOnly()) releaseRemote();
             s.painted = false;
             $("screen-desktop-status").textContent = data.reason === "capture"
-              ? "Windows stopped drawing the screen. Retrying automatically. Restore Windows App if minimized."
-              : "Waiting for the Windows desktop. Restore Windows App, sign in or complete any secure prompt there.";
+              ? "Restoring the picture automatically…"
+              : "Waiting for the desktop. Control resumes automatically when it is available.";
             $("screen-locked").hidden = false;
             controls();
           }
@@ -1932,7 +1933,7 @@
     else if (document.activeElement !== keyboard) focusKeyboard();
     else showSoftKeys(false);
   });
-  $("screen-redraw").addEventListener("click", () => void control("refresh").catch(error => message(error.message)));
+  $("screen-redraw")?.addEventListener("click", () => void control("refresh").catch(error => message(error.message)));
   $("screen-display").addEventListener("change", () => {
     const value = $("screen-display").value, s = session;
     prefs.display = value === "" ? null : Number(value);

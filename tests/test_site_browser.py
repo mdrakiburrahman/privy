@@ -166,7 +166,8 @@ class FakeRelay:
             else:
                 route.send(json.dumps({"type": "error", "code": fault, "message": fault}))
                 return
-        threading.Thread(target=self.manager.serve, args=(channel,), daemon=True).start()
+        channel.worker = threading.Thread(target=self.manager.serve, args=(channel,), daemon=True)
+        channel.worker.start()
 
     async def drop(self) -> None:
         """The network goes away: the socket closes without the listener saying goodbye."""
@@ -283,13 +284,14 @@ def run(scenario) -> None:
     asyncio.run(scenario)
 
 
-def test_connection_string_is_validated_masked_and_remembered_only_when_asked(site):
+def test_connection_string_is_readable_validated_and_saved_only_when_asked(site):
     async def scenario():
         async with workspace("chromium") as w:
             page = w.page
             await page.goto(site)
             field = page.locator("#screen-connection")
-            assert await field.get_attribute("type") == "password"
+            assert await field.get_attribute("type") == "text"
+            assert not await field.get_attribute("name")
             assert await page.locator("#screen-connect").is_disabled()
             namespace_only = f"Endpoint=sb://{NAMESPACE}/;SharedAccessKeyName=all;SharedAccessKey={KEY}"
             for text, problem in (
@@ -315,16 +317,33 @@ def test_connection_string_is_validated_masked_and_remembered_only_when_asked(si
             assert await page.evaluate("() => localStorage.length") == 0
             await page.click("#screen-disconnect")
 
-            await page.check("#screen-remember")
+            await page.evaluate("value => localStorage.setItem('privy.screen.connection',value)", CONNECTION)
+            await page.reload()
+            assert await field.input_value() == CONNECTION
+            other = CONNECTION.replace(ENTITY, "other")
+            await field.fill(other)
+            await page.click("#screen-save")
+            await page.reload()
+            assert await field.input_value() == other
+            saved = page.locator("#screen-saved")
+            assert ENTITY in await saved.inner_text() and NAMESPACE in await saved.inner_text()
+            assert KEY not in await saved.inner_text()
+            await saved.select_option("1")
+            await page.reload()
+            assert await field.input_value() == CONNECTION
             await page.click("#screen-connect")
             await page.wait_for_function(
                 "() => document.querySelector('#screen-control').dataset.state === 'live'"
             )
-            assert await page.evaluate("() => localStorage.getItem('privy.screen.connection')") == CONNECTION
+            for control in ("screen-saved", "screen-save", "screen-delete", "screen-connection"):
+                assert await page.is_disabled("#" + control)
             await page.click("#screen-disconnect")
+            await page.click("#screen-delete")
             await page.reload()
-            assert await field.input_value() == CONNECTION and await page.is_checked("#screen-remember")
-            await page.uncheck("#screen-remember")
+            assert await field.input_value() == "" and ENTITY not in await saved.inner_text()
+            await saved.select_option("0")
+            assert await field.input_value() == other
+            await page.click("#screen-delete")
             assert await page.evaluate("() => localStorage.length") == 0
             assert not w.errors
 
@@ -451,33 +470,96 @@ def test_phone_retries_missing_ready_and_missing_picture_without_sending_blind_i
     run(scenario())
 
 
-def test_startup_retries_are_bounded_and_stop_on_disconnect_or_refusal(site):
+def test_startup_retries_stop_on_disconnect_or_refusal(site):
     async def scenario():
         async with workspace("chromium") as w:
             page, relay = w.page, w.relay
             await page.goto(site)
             await page.fill("#screen-connection", CONNECTION)
-            for reason in ("capacity", "unavailable", "stopped_locally"):
+            for reason in ("capacity", "unavailable", "stopped_locally", "unauthorized"):
                 relay.failures = [reason]
                 await page.click("#screen-connect")
                 await async_api.expect(page.locator("#screen-message")).to_have_text(reason)
-            assert len(relay.channels) == 3
-            relay.failures = ["startup_timeout"] * 3
+            assert len(relay.channels) == 4
+            relay.failures = ["startup_timeout"] * 4
             await page.click("#screen-connect")
-            await async_api.expect(page.locator("#screen-message")).to_have_text("startup_timeout")
-            assert len(relay.channels) == 6
+            await async_api.expect(page.locator("#screen-state")).to_have_text("Reconnecting…")
+            await page.click("#screen-disconnect")
+            count = len(relay.channels)
+            await page.wait_for_timeout(1100)
+            assert len(relay.channels) == count
             relay.failures = ["no_ready"]
             await page.click("#screen-connect")
             await async_api.expect(page.locator("#screen-state")).to_contain_text("Waiting for listener")
             await page.click("#screen-disconnect")
             await page.wait_for_timeout(800)
-            assert len(relay.channels) == 7 and (await dataset(page))["state"] == "idle"
+            assert len(relay.channels) == count + 1 and (await dataset(page))["state"] == "idle"
             assert not w.errors
 
     run(scenario())
 
 
-@pytest.mark.parametrize("recovery", ["network", "legacy", "retry"])
+def test_secure_desktop_waits_on_one_stream_until_a_fresh_frame(site):
+    async def scenario():
+        async with workspace("chromium") as w:
+            page = w.page
+            await page.clock.install()
+            w.desktop.available = False
+            await page.goto(site)
+            await page.fill("#screen-connection", CONNECTION)
+            await page.click("#screen-connect")
+            await async_api.expect(page.locator("#screen-locked")).to_be_visible()
+            for _ in range(4):
+                await page.clock.fast_forward(15000)
+                await asyncio.sleep(0.15)
+            assert len(w.relay.channels) == 1 and not w.desktop.captures
+            assert await page.is_disabled("#screen-soft-keyboard")
+            w.desktop.available = True
+            await wait_frames(page, 1)
+            assert await page.is_hidden("#screen-locked") and len(w.relay.channels) == 1
+            assert await page.is_enabled("#screen-soft-keyboard")
+            assert not w.errors
+
+    run(scenario())
+
+
+def test_one_connect_survives_prolonged_picture_loss_and_restores_control(site):
+    async def scenario():
+        async with workspace("chromium") as w:
+            page, relay = w.page, w.relay
+            await page.clock.install()
+            await page.goto(site)
+            relay.failures = ["no_picture"] * 8
+            await page.fill("#screen-connection", CONNECTION)
+            await page.click("#screen-connect")
+            status = page.locator("#screen-state")
+            for _ in range(8):
+                await async_api.expect(status).to_have_text("Waiting for picture…")
+                assert await page.is_disabled("#screen-soft-keyboard")
+                await page.clock.fast_forward(6100)
+                await received(relay.channels[-1], {"type": "refresh"})
+                await page.clock.fast_forward(19000)
+                await async_api.expect(status).to_have_text("Reconnecting…")
+                # The browser clock jumps, but the real listener thread still has to release the viewer ID.
+                worker = relay.channels[-1].worker
+                await asyncio.to_thread(worker.join, 5)
+                assert not worker.is_alive()
+                await page.clock.fast_forward(8100)
+            await wait_frames(page, 1)
+            assert len(relay.channels) == 9 and relay.manager.active_sessions == 1
+            assert len({channel.hello()["session"] for channel in relay.channels}) == 1
+            assert all(channel.closed for channel in relay.channels[:-1])
+            assert not presses(w.desktop.events)
+            await page.mouse.click(*await canvas_point(page, WIDE, 800, 300))
+            await events_until(w.desktop, lambda events: ("left", (800, 300)) in presses(events))
+            await page.click("#screen-disconnect")
+            await page.clock.fast_forward(60000)
+            assert len(relay.channels) == 9
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("recovery", ["network", "legacy"])
 def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_machine_does_not(
     site, recovery
 ):
@@ -498,8 +580,6 @@ def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_ma
                 for _ in range(2):
                     for state in ("available", "unavailable"):
                         relay.channels[0].send(json.dumps({"type": "state", "desktop": state}))
-            elif recovery == "retry":
-                await page.click("#screen-retry-picture")
             else:
                 await relay.drop()
             await page.wait_for_function(
@@ -570,81 +650,6 @@ def test_resolution_targets_one_live_display_and_tracks_windows_geometry(site, e
             w.desktop.available = False
             await async_api.expect(button).to_be_disabled()
             assert len(sent) == 1
-            assert not w.errors
-
-    run(scenario())
-
-
-def test_wake_desktop_is_offered_on_the_locked_notice_sends_one_guarded_request_and_explains_a_timeout(site):
-    async def scenario():
-        async with workspace("chromium") as w:
-            page, desktop = w.page, w.desktop
-            sent = []
-
-            async def relay_http(route) -> None:
-                sent.append(route.request)
-                await route.fulfill(status=202, body="")
-
-            await page.route(f"https://{NAMESPACE}/**", relay_http)
-            await page.clock.install()
-            await connect(page, site)
-            wake, status = page.locator("#screen-wake"), page.locator("#screen-wake-status")
-            assert not await wake.is_visible()
-
-            desktop.available = False
-            await async_api.expect(wake).to_be_visible()
-            await page.check("#screen-view-only")
-            await async_api.expect(wake).to_be_disabled()
-            await async_api.expect(status).to_contain_text("View only is on")
-            await page.uncheck("#screen-view-only")
-            await wake.click()
-            await async_api.expect(page.locator("#screen-wake-confirm")).to_contain_text(
-                "only works on virtual machines"
-            )
-            await page.click("#screen-wake-go")
-            await async_api.expect(status).to_contain_text("Waking the desktop")
-            deadline = time.monotonic() + 5
-            while not sent:
-                assert time.monotonic() < deadline, "the page sent no wake request"
-                await asyncio.sleep(0.05)
-
-            request = sent[0]
-            url = urllib.parse.urlsplit(request.url)
-            query = urllib.parse.parse_qs(url.query)
-            assert (request.method, url.netloc, url.path) == ("POST", NAMESPACE, f"/{ENTITY}")
-            assert (query["sb-hc-action"], query["sb-hc-id"]) == (["connect"], ["privy"])
-            claims = signed_with_key(query["sb-hc-token"][0])
-            assert urllib.parse.unquote(claims["sr"]) == f"http://{NAMESPACE}/{ENTITY}"
-            assert int(claims["se"]) <= time.time() + 310
-            assert request.headers["content-type"].startswith("text/plain")
-            wanted = ExecRequest.from_json(request.post_data)
-            assert (wanted.kind, wanted.action, wanted.timeout_s) == ("powershell", "exec", 120)
-            for guard in (
-                "(Get-Process -Id $PID).SessionId",
-                "WTSQuerySessionInformationW([IntPtr]::Zero, $id, 8",
-                "if ($state -ne 4)",
-                "'Virtual Machine|",
-                'tscon.exe" $id /dest:console',
-            ):
-                assert guard in wanted.code
-
-            desktop.available = True
-            await page.wait_for_function(
-                "() => document.querySelector('#screen-control').dataset.wake === 'awake'"
-            )
-            await async_api.expect(page.locator("#screen-toast")).to_contain_text("Desktop awake")
-
-            desktop.available = False
-            await wake.click()
-            await page.click("#screen-wake-go")
-            await async_api.expect(status).to_contain_text("Waking the desktop")
-            # Past the 90 s wait in ping-sized steps, as real time would pass, so the link stays fresh.
-            for _ in range(6):
-                await page.clock.fast_forward(15_500)
-                await asyncio.sleep(0.3)
-            await async_api.expect(status).to_contain_text("Connect with Windows App, sign in")
-            await async_api.expect(wake).to_be_visible()
-            assert len(sent) == 2
             assert not w.errors
 
     run(scenario())

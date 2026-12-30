@@ -273,6 +273,26 @@ def test_auto_quality_resends_motion_tiles_sharper_once():
 # ---- sessions ---------------------------------------------------------------------------------
 
 
+def test_refresh_reopens_capture_on_its_owner_thread_and_resends_unchanged_picture(monkeypatch):
+    desktop = SyntheticDesktop()
+    capture = desktop.capture
+    owners, releases = [], []
+
+    def grab(rect):
+        owners.append(threading.get_ident())
+        return capture(rect)
+
+    monkeypatch.setattr(desktop, "capture", grab)
+    monkeypatch.setattr(desktop, "release_thread", lambda: releases.append(threading.get_ident()))
+    viewer = Viewer(manager_for(desktop), quality="quality")
+    first, _ = viewer.update()
+    viewer.send(type="refresh")
+    recovered, _ = viewer.update()
+    assert recovered["key"] and recovered["seq"] > first["seq"]
+    assert releases == [owners[0]] and owners[-1] == owners[0]
+    viewer.close()
+
+
 def test_pointer_input_lands_on_the_chosen_display_and_stale_epochs_are_dropped():
     desktop = SyntheticDesktop()
     viewer = Viewer(manager_for(desktop), display=2, max_width=240, max_height=320)

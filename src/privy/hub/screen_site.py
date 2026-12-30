@@ -50,18 +50,14 @@ max(24px,env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left))}
 .site-connection{flex:1 1 380px}
 .site-connection input{font:12px var(--mono)}
 .site-connection input[aria-invalid="true"]{border-color:var(--red);outline-color:var(--red)}
-.site-remember{display:flex;align-items:center;gap:7px;flex-basis:100%;font-size:11px;color:var(--muted);cursor:pointer}
+.site-saved{display:flex;align-items:flex-end;gap:8px;flex:1 1 100%;min-width:0}
+.site-saved label{flex:1;min-width:0}.site-saved select{width:100%}
 .site-error{flex-basis:100%;margin:0;color:var(--red);font-size:11px;font-weight:600}
 .site-help{margin-bottom:16px}
 .site-footer{display:flex;flex-wrap:wrap;gap:8px 16px;justify-content:space-between;margin-top:22px;color:var(--faint);
 font:10px var(--mono)}
 .site-missing{max-width:520px;margin:18vh auto;padding:0 20px;text-align:center}
 .site-missing h1{font-size:24px;margin-bottom:10px}
-.screen-wake{display:grid;justify-items:center;gap:12px;max-width:460px}
-.screen-wake p{margin:0}.screen-wake [hidden]{display:none}
-.screen-wake-confirm{display:grid;justify-items:center;gap:12px;font:400 12px/1.55 var(--sans);color:#cfe0e6}
-.screen-wake-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
-.screen-wake-status{font:400 12px/1.5 var(--sans);color:#cfe0e6}.screen-wake-status:empty{display:none}
 @media(max-width:760px){.exec-heading{margin:0 0 16px}.exec-heading h1{font-size:24px}.exec-heading p{font-size:12px}
 .site-connect .exec-button.primary{flex:1 1 100%}.exec-badge{display:none}}
 """
@@ -119,22 +115,25 @@ def page(commit: str, version: str, *, script: str, style: str) -> str:
 <span class="exec-badge"><i></i> LIVE · INTERACTIVE</span></div>
 <noscript><p class="status warn">JavaScript is required for Screen Control.</p></noscript>
 <form class="exec-controls site-connect" autocomplete="off" novalidate>
-<label class="exec-field site-connection">Relay connection string<input id="screen-connection" name="connection"
- type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+<div class="site-saved">
+<label class="exec-field">Saved on this device<select id="screen-saved"></select></label>
+<button type="button" class="exec-button" id="screen-save">Save</button>
+<button type="button" class="exec-button" id="screen-delete">Delete</button></div>
+<label class="exec-field site-connection">Relay connection string<input id="screen-connection"
+ type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
  placeholder="Endpoint=sb://…;SharedAccessKeyName=…;SharedAccessKey=…;EntityPath=…"
  aria-describedby="screen-connection-error screen-connection-help"></label>
 <label class="exec-field screen-field-small">Quality<select id="screen-quality">
 <option value="auto">Auto</option><option value="speed">Speed</option><option value="quality">Quality</option></select></label>
 <button type="submit" id="screen-connect" class="exec-button primary" disabled>{SCREEN_ICON}Connect</button>
-<label class="site-remember"><input type="checkbox" id="screen-remember"> Remember on this device</label>
 <p id="screen-connection-error" class="site-error" role="alert" hidden></p>
 </form>
 <p id="screen-connection-help" class="fine site-help">Paste the connection string of a shared access policy with Send
 rights on the listener's Hybrid Connection (in the Azure portal: the Relay namespace, Hybrid Connections, the connection,
-then Shared access policies). It stays in this browser: each connection signs a ten-minute token with it, and Remember
-on this device keeps it in this browser's storage until you clear the box.</p>
+then Shared access policies). Save keeps the full string in this browser. Anyone using this profile can read it.
+Save only on a trusted device.</p>
 <div id="screen-message" role="alert" hidden></div>
-{panel(uploads=False, wake=True, pointer_buttons=True)}
+{panel(uploads=False, resolution=True, pointer_buttons=True)}
 <div class="exec-bottom"><span>{SCREEN_ICON}Anyone with the connection string can see and control that machine:
 treat it like a password. The person at the machine sees a banner and can stop the session.</span>
 <span>Lock screen, UAC prompts, and Ctrl+Alt+Del are out of reach. Uploading files needs privy hub.</span></div>

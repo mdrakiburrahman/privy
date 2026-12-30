@@ -76,10 +76,9 @@ def test_site_is_self_contained_under_a_strict_policy_and_stamped(tmp_path):
 
 
 @pytest.mark.skipif(POWERSHELL is None, reason="needs PowerShell")
-def test_wake_command_is_valid_powershell():
+def test_resolution_command_is_valid_powershell():
     # The page can't read the listener's reply, so a command that doesn't parse would fail silently.
-    script = (Path(privy.hub.__file__).parent / "assets" / "screen_relay.js").read_text(encoding="utf-8")
-    command = re.search(r"WAKE_COMMAND = String\.raw`(.*?)`;", script, re.S).group(1)
+    command = (Path(privy.hub.__file__).parent / "assets" / "resolution.ps1").read_text(encoding="utf-8")
     parse = (
         "$errors = $null; [void][System.Management.Automation.Language.Parser]::ParseInput("
         "[Console]::In.ReadToEnd(), [ref]$null, [ref]$errors); $errors.Count"
