@@ -477,7 +477,10 @@ def test_startup_retries_are_bounded_and_stop_on_disconnect_or_refusal(site):
     run(scenario())
 
 
-def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_machine_does_not(site):
+@pytest.mark.parametrize("recovery", ["network", "legacy", "retry"])
+def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_machine_does_not(
+    site, recovery
+):
     async def scenario():
         async with workspace("chromium") as w:
             page, desktop, relay = w.page, w.desktop, w.relay
@@ -486,7 +489,19 @@ def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_ma
             await page.wait_for_function("() => document.querySelector('#screen-canvas').width === 1600")
             zoom = (await dataset(page))["zoom"]
 
-            await relay.drop()
+            desktop.available = False
+            notice = page.locator("#screen-locked")
+            await async_api.expect(notice).to_be_visible()
+            await async_api.expect(page.locator("#screen-soft-keyboard")).to_be_disabled()
+            desktop.available = True
+            if recovery == "legacy":
+                for _ in range(2):
+                    for state in ("available", "unavailable"):
+                        relay.channels[0].send(json.dumps({"type": "state", "desktop": state}))
+            elif recovery == "retry":
+                await page.click("#screen-retry-picture")
+            else:
+                await relay.drop()
             await page.wait_for_function(
                 "() => document.querySelector('#screen-control').dataset.state === 'reconnecting'"
             )
@@ -495,10 +510,13 @@ def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_ma
             )
             assert len(relay.urls) == 2
             hello = relay.channels[1].hello()
+            assert hello["session"] == relay.channels[0].hello()["session"]
             assert (hello["display"], hello["max_width"], hello["max_height"]) == (1, 1600, 900)
             assert (await dataset(page))["zoom"] == zoom
             frames = int((await dataset(page))["frames"])
             await wait_frames(page, frames + 1)
+            await async_api.expect(notice).to_be_hidden()
+            await async_api.expect(page.locator("#screen-soft-keyboard")).to_be_enabled()
             x, y = await canvas_point(page, WIDE, 1200, 300)
             count = len(presses(desktop.events))
             await page.mouse.click(x, y)

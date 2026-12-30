@@ -129,10 +129,12 @@ def panel(*, uploads: bool, wake: bool = False, pointer_buttons: bool = False) -
         if uploads
         else "Click or tap the screen to control it."
     )
-    locked = "The remote desktop is locked or showing a secure screen."
+    locked = "Windows isn't showing the desktop. If it's locked or showing a secure prompt, use Windows App to continue."
     if wake:
-        locked = f"""<div class="screen-wake"><p>{locked}</p>
-<button type="button" id="screen-wake" class="exec-button primary">Wake desktop</button>
+        locked = f"""<div class="screen-wake"><p id="screen-desktop-status">{locked}</p>
+<div class="screen-wake-actions">
+<button type="button" id="screen-retry-picture" class="exec-button primary">Retry picture</button>
+<button type="button" id="screen-wake" class="exec-button">Wake desktop</button></div>
 <div id="screen-wake-confirm" class="screen-wake-confirm" hidden><p>Wake desktop moves this Windows session onto the
 virtual machine's own console, so it keeps running and Screen Control can see and use it after Windows App
 disconnects. It only works on virtual machines, and it can't unlock a lock screen or sign anyone in. The console

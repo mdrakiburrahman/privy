@@ -23,7 +23,9 @@ from privy.screen import (
     QUALITIES,
     TILE,
     WINDOW_UPDATES,
+    DesktopUnavailable,
     Frame,
+    Monitor,
     ProtocolError,
     ScreenManager,
     TileEncoder,
@@ -129,6 +131,53 @@ def test_hello_must_be_a_valid_v1_screen_hello(message, code):
     with pytest.raises(ProtocolError) as error:
         parse_hello(message)
     assert error.value.code == code
+
+
+def test_inaccessible_desktop_waits_without_accepting_input(monkeypatch):
+    monkeypatch.setattr("privy.screen.DESKTOP_POLL_S", 0.05)
+    desktop = SyntheticDesktop()
+    desktop.available = False
+    viewer = Viewer(manager_for(desktop))
+    assert viewer.expect("state")["reason"] == "desktop"
+    viewer.input(*click(30, 45))
+    viewer.send(type="ping", t=1)
+    viewer.expect("pong")
+    assert not presses(desktop.events) and not desktop.captures
+    desktop.available = True
+    assert viewer.expect("state")["desktop"] == "available"
+    assert viewer.update()[0]["key"]
+    viewer.close()
+
+
+def test_capture_recovers_on_fresh_device_before_advertising_control(monkeypatch):
+    monkeypatch.setattr("privy.screen.DESKTOP_POLL_S", 0.05)
+    desktop = SyntheticDesktop()
+    capture = desktop.capture
+    failures = []
+    releases = []
+    replacement = Monitor(0, 0, 640, 480, primary=True, name="RDP")
+
+    def grab(rect):
+        if len(failures) < 2:
+            failures.append(rect)
+            desktop.displays = [replacement]
+            raise DesktopUnavailable("stale device context")
+        assert rect == replacement and len(releases) >= 2
+        return capture(rect)
+
+    monkeypatch.setattr(desktop, "capture", grab)
+    monkeypatch.setattr(desktop, "release_thread", lambda: releases.append(True))
+    viewer = Viewer(manager_for(desktop))
+    state = viewer.expect("state")
+    assert (state["desktop"], state["reason"]) == ("unavailable", "capture")
+    geometry = viewer.expect("geometry", "state")
+    assert geometry["type"] == "geometry"
+    assert viewer.expect("state")["desktop"] == "available"
+    header, _ = viewer.update()
+    assert header["key"] and header["epoch"] == geometry["epoch"]
+    viewer.input(*click(30, 45), epoch=geometry["epoch"])
+    desktop.wait_for(lambda events: ("left", (30, 45)) in presses(events))
+    viewer.close()
 
 
 def test_hello_viewer_names_cannot_spoof_the_banner():
