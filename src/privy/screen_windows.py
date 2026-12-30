@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 from ctypes import wintypes as wt
 from typing import Any
 
-from privy.screen import DesktopUnavailable, Frame, Monitor
+from privy.screen import DesktopUnavailable, DisplayInterrupted, Frame, Monitor
 
 if sys.platform != "win32":  # pragma: no cover - imported only on Windows
     raise ImportError("privy.screen_windows requires Windows")
@@ -596,10 +596,14 @@ class _GdiCapture:
     def grab(self, rect: Monitor) -> Frame:
         if (rect.width, rect.height) != self._size:
             self._allocate(rect.width, rect.height)
+        ctypes.set_last_error(0)
         if not _BitBlt(
             self._memory, 0, 0, rect.width, rect.height, self._screen, rect.left, rect.top, SRCCOPY
         ):
-            raise DesktopUnavailable(f"screen capture failed (error {ctypes.get_last_error()})")
+            error = ctypes.get_last_error()
+            if error == 6:  # ERROR_INVALID_HANDLE also occurs when RDP suspends display updates.
+                raise DisplayInterrupted("display capture interrupted (error 6)")
+            raise DesktopUnavailable(f"screen capture failed (error {error})")
         _GdiFlush()
         return Frame(rect.width, rect.height, rect.width * 4, self._buffer)
 

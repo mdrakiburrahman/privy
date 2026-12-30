@@ -99,6 +99,10 @@ class DesktopUnavailable(RuntimeError):
     """The interactive desktop cannot be captured right now (locked, secure desktop, or asleep)."""
 
 
+class DisplayInterrupted(DesktopUnavailable):
+    """The display surface disappeared; the desktop itself may still be accessible."""
+
+
 @dataclass(frozen=True)
 class Monitor:
     """A display's rectangle in physical virtual-desktop pixels."""
@@ -609,6 +613,7 @@ class ScreenSession:
         self.frames = 0
         self.first_frame_s: float | None = None
         self._desktop_locked = False
+        self._resume_after_seq: int | None = None
         self._first_deadline = math.inf
 
     # ---- public -----------------------------------------------------------------------------
@@ -707,6 +712,8 @@ class ScreenSession:
                 self._dispatch(message)
             if self._paused or self._desktop_locked:
                 self._first_deadline = now + FIRST_FRAME_TIMEOUT_S
+                if self._desktop_locked and (self._keys or self._buttons):
+                    self._release_all()
             elif not self.frames and now >= self._first_deadline:
                 log.warning("SCREEN first frame timeout %s", short_id(self.id))
                 self.end("first_frame_timeout")
@@ -715,10 +722,10 @@ class ScreenSession:
                 self.end("viewer_lost")
             elif now - self._last_activity > self._idle_ttl_s:
                 self.end("idle")
-            if now >= next_cursor:
+            if not self._desktop_locked and now >= next_cursor:
                 next_cursor = now + CURSOR_POLL_S
                 self._poll_cursor()
-            if now >= next_clipboard:
+            if not self._desktop_locked and now >= next_clipboard:
                 next_clipboard = now + CLIPBOARD_POLL_S
                 self._poll_clipboard()
             if now >= next_heartbeat:
@@ -748,7 +755,9 @@ class ScreenSession:
                 self.end("viewer_closed")
                 return
             self._last_activity = self._clock()
-            if kind == "input":
+            if kind in ("clipboard", "clipboard_get") and self._desktop_locked:
+                self._notice("desktop_unavailable", "Clipboard is paused until the picture returns.")
+            elif kind == "input":
                 self._input(obj)
             elif kind == "settings":
                 self._apply_settings(obj)
@@ -773,6 +782,12 @@ class ScreenSession:
 
     def _ack(self, seq: int) -> None:
         with self._cond:
+            if seq not in self._inflight:
+                return
+            if self._resume_after_seq is not None and seq >= self._resume_after_seq:
+                self._desktop_locked = False
+                self._resume_after_seq = None
+                self._cursor = None
             for done in [s for s in self._inflight if s <= seq]:
                 del self._inflight[done]
             self._cond.notify_all()
@@ -999,7 +1014,9 @@ class ScreenSession:
 
         def suspend(reason: str) -> None:
             nonlocal unavailable
-            self._desktop_locked = True
+            with self._cond:
+                self._desktop_locked = True
+                self._resume_after_seq = None
             self._safe(self._backend.release_thread)
             if reason != unavailable:
                 unavailable = reason
@@ -1009,7 +1026,7 @@ class ScreenSession:
                         "desktop": "unavailable",
                         "reason": reason,
                         "message": "Windows is not providing a picture. Retrying capture."
-                        if reason == "capture"
+                        if reason != "desktop"
                         else "The Windows desktop is inaccessible. Check for a lock or secure prompt.",
                     }
                 )
@@ -1056,9 +1073,10 @@ class ScreenSession:
                 try:
                     frame = self._backend.capture(geo.rect)
                 except DesktopUnavailable as exc:
-                    if unavailable != "capture":
+                    reason = "display" if isinstance(exc, DisplayInterrupted) else "capture"
+                    if unavailable != reason:
                         log.debug("Reopening screen capture: %s", exc)
-                    suspend("capture")
+                    suspend(reason)
                     next_desktop = self._clock() + DESKTOP_POLL_S
                     continue
                 quality = QUALITIES[settings.quality]
@@ -1076,7 +1094,9 @@ class ScreenSession:
                 if tiles:
                     if unavailable:
                         unavailable = None
-                        self._desktop_locked = False
+                        # A recovered surface isn't interactive until the viewer has its new picture.
+                        with self._cond:
+                            self._resume_after_seq = self._seq + 1
                         self._send({"type": "state", "desktop": "available", "message": None})
                     last_change = finished
                     with self._cond:

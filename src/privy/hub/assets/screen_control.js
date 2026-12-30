@@ -134,9 +134,10 @@
     transport.updateSaved?.(!!s);
     enable("screen-display", live);
     transport.updateResolution?.();
-    for (const id of ["screen-redraw", "screen-clipboard-get", "screen-upload", "screen-minimap-toggle"]) enable(id, live);
+    for (const id of ["screen-redraw", "screen-upload", "screen-minimap-toggle"]) enable(id, live);
+    enable("screen-clipboard-get", live && (!relay || s.painted));
     enable("screen-fullscreen", live || fullscreen());
-    enable("screen-clipboard-send", live && !viewOnly());
+    enable("screen-clipboard-send", controlling());
     enable("screen-soft-keyboard", controlling());
     pointerButtons();
     for (const button of root.querySelectorAll("[data-keys], [data-key], [data-mod]")) button.disabled = !controlling();
@@ -482,6 +483,7 @@
   function resumed(s, ready) {
     if (session !== s || s.phase === "closed") return;
     s.ack = null;
+    s.failedFrame = null;
     s.inbox = [];
     s.inputTimes.clear();
     s.cursor = null;
@@ -608,6 +610,7 @@
       if (header.final) acknowledge(s, header.seq);
       return;
     }
+    if (relay && (s.failedFrame === header.seq || (!s.painted && !header.key))) return;
     if (canvas.width !== header.width || canvas.height !== header.height) {
       resizeCanvas(header.width, header.height, true);
       layout();
@@ -623,10 +626,16 @@
         if (current()) context.drawImage(bitmap, x, y);
         bitmap.close();
       }
-    } finally {
-      if (header.final && current()) acknowledge(s, header.seq);
+    } catch (error) {
+      if (current() && relay && !s.painted) {
+        s.failedFrame = header.seq;
+      } else if (current() && header.final) {
+        acknowledge(s, header.seq);
+      }
+      throw error;
     }
     if (!header.final || !current()) return;
+    acknowledge(s, header.seq);
     if (relay && !s.painted) {
       // A replacement listener connection starts healthy without sending an "available" event.
       if (!$("screen-locked").hidden) $("screen-locked").hidden = true;
@@ -679,11 +688,24 @@
       case "state":
         if (relay) {
           if (data.desktop === "unavailable") {
-            if (s.painted && !viewOnly()) releaseRemote();
+            if (s.painted) {
+              stopMotion();
+              s.outbox = s.outbox.filter(item => {
+                if (item.control?.action === "clipboard" || item.control?.action === "clipboard_get") {
+                  item.reject(new Error("Clipboard paused until the picture returns."));
+                  return false;
+                }
+                return !item.event;
+              });
+              if (!viewOnly()) releaseRemote();
+              s.pad = s.lastClick = null;
+              context.clearRect(0, 0, canvas.width, canvas.height);
+              minimapContext.clearRect(0, 0, minimapCanvas.width, minimapCanvas.height);
+            }
             s.painted = false;
-            $("screen-desktop-status").textContent = data.reason === "capture"
-              ? "Restoring the picture automatically…"
-              : "Waiting for the desktop. Control resumes automatically when it is available.";
+            $("screen-desktop-status").textContent = data.reason === "desktop"
+              ? "Waiting for the desktop. Control resumes automatically when it is available."
+              : "Connected. Waiting for Windows to resume the picture…";
             $("screen-locked").hidden = false;
             controls();
           }
