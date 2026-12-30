@@ -590,6 +590,7 @@ class ScreenSession:
         self._end_reason: str | None = None
         self._paused = False
         self._keyframe = True
+        self._reopen_capture = False
         self._seq = 0
         self._inflight: dict[int, int] = {}
         self._last_input_seq: int | None = None
@@ -752,7 +753,7 @@ class ScreenSession:
             elif kind == "settings":
                 self._apply_settings(obj)
             elif kind == "refresh":
-                self._request_keyframe()
+                self._request_keyframe(reopen=True)
             elif kind == "pause":
                 with self._cond:
                     self._paused = True
@@ -776,8 +777,9 @@ class ScreenSession:
                 del self._inflight[done]
             self._cond.notify_all()
 
-    def _request_keyframe(self) -> None:
+    def _request_keyframe(self, *, reopen: bool = False) -> None:
         with self._cond:
+            self._reopen_capture |= reopen
             self._keyframe = True
             self._inflight.clear()
             self._active_until = self._clock() + ACTIVE_S
@@ -1020,7 +1022,13 @@ class ScreenSession:
                         return
                     geo, settings, key = self._geo, self._settings, self._keyframe
                     self._keyframe = False
+                    reopen, self._reopen_capture = self._reopen_capture, False
                 now = self._clock()
+                if reopen:
+                    # GDI resources belong to this thread, not the control thread requesting refresh.
+                    log.info("SCREEN reopening capture %s frames=%d", short_id(self.id), self.frames)
+                    self._safe(self._backend.release_thread)
+                    next_desktop = next_displays = now
                 if unavailable and now < next_desktop:
                     with self._cond:
                         self._cond.wait(next_desktop - now)
@@ -1142,12 +1150,15 @@ class ScreenSession:
                 "key": key,
                 "input": self._last_input_seq,
             }
+            # An immediate ack or refresh can arrive before the last send returns.
+            self._inflight[seq] = 0
         total = 0
         for message in pack_update(tiles, header):
             self._channel.send(message)
             total += len(message)
         with self._cond:
-            self._inflight[seq] = total
+            if seq in self._inflight:
+                self._inflight[seq] = total
         self.frames += 1
         if self.first_frame_s is None:
             self.first_frame_s = time.time() - self.started_at

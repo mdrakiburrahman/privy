@@ -96,7 +96,7 @@ SPECIAL_KEYS = (
 )
 
 
-def panel(*, uploads: bool, wake: bool = False, pointer_buttons: bool = False) -> str:
+def panel(*, uploads: bool, resolution: bool = False, pointer_buttons: bool = False) -> str:
     """The live screen with its toolbar, shared by the hub page and the static site."""
     keys = "".join(
         f'<button type="button" class="exec-button" data-keys="{html.escape(name, quote=True)}">{html.escape(label)}</button>'
@@ -129,19 +129,7 @@ def panel(*, uploads: bool, wake: bool = False, pointer_buttons: bool = False) -
         if uploads
         else "Click or tap the screen to control it."
     )
-    locked = "Windows isn't showing the desktop. If it's locked or showing a secure prompt, use Windows App to continue."
-    if wake:
-        locked = f"""<div class="screen-wake"><p id="screen-desktop-status">{locked}</p>
-<div class="screen-wake-actions">
-<button type="button" id="screen-retry-picture" class="exec-button primary">Retry picture</button>
-<button type="button" id="screen-wake" class="exec-button">Wake desktop</button></div>
-<div id="screen-wake-confirm" class="screen-wake-confirm" hidden><p>Wake desktop moves this Windows session onto the
-virtual machine's own console, so it keeps running and Screen Control can see and use it after Windows App
-disconnects. It only works on virtual machines, and it can't unlock a lock screen or sign anyone in. The console
-usually runs at a lower resolution until Windows App connects again.</p>
-<div class="screen-wake-actions"><button type="button" id="screen-wake-go" class="exec-button primary">Wake desktop</button>
-<button type="button" id="screen-wake-cancel" class="exec-button">Cancel</button></div></div>
-<p id="screen-wake-status" class="screen-wake-status" role="status"></p></div>"""
+    locked = "Waiting for the desktop. Control resumes automatically when it is available."
     return f"""<div id="screen-panel" class="exec-terminal-panel screen-panel">
 <div id="screen-bar" class="exec-terminal-bar screen-bar"><div class="exec-terminal-title"><span class="exec-traffic"
  aria-hidden="true"><i></i><i></i><i></i></span><span id="screen-session-label">Your next session starts here</span>
@@ -150,7 +138,7 @@ usually runs at a lower resolution until Windows App connects again.</p>
 <span id="screen-state" role="status">Ready</span>
 <select id="screen-display" class="screen-select" aria-label="Display" title="Display" disabled>
 <option value="">Primary display</option></select>
-{'<button type="button" id="screen-resolution" class="exec-button" disabled>Resolution</button>' if wake else ""}
+{'<button type="button" id="screen-resolution" class="exec-button" disabled>Resolution</button>' if resolution else ""}
 <div class="screen-zoom" role="group" aria-label="Zoom">
 <button type="button" id="screen-zoom-out" class="exec-button" data-local aria-label="Zoom out" title="Zoom out" disabled>−</button>
 <button type="button" id="screen-zoom-level" class="exec-button" data-local aria-label="Zoom level" disabled>Fit</button>
@@ -163,7 +151,7 @@ usually runs at a lower resolution until Windows App connects again.</p>
 <details class="screen-keys"><summary class="exec-button">Keys</summary><div class="screen-keys-menu">{keys}</div></details>
 <button type="button" id="screen-clipboard-send" class="exec-button" disabled title="Copy this computer's clipboard text to the remote machine">Send clipboard</button>
 <button type="button" id="screen-clipboard-get" class="exec-button" disabled title="Copy the remote clipboard text to this computer">Get clipboard</button>
-{upload_button if uploads else ""}<button type="button" id="screen-redraw" class="exec-button" disabled>Redraw</button>
+{upload_button if uploads else ""}{'<button type="button" id="screen-redraw" class="exec-button" disabled>Redraw</button>' if not resolution else ""}
 <button type="button" id="screen-autohide" class="exec-button" data-local aria-pressed="false" hidden>{PIN_ICON}<span>Hover to hide</span></button>
 <button type="button" id="screen-fullscreen" class="exec-button" disabled>{ENTER_FULL_ICON}{EXIT_FULL_ICON}<span>Full screen</span></button>
 <button type="button" id="screen-disconnect" class="exec-button" disabled>Disconnect</button></div></div>
@@ -184,7 +172,7 @@ autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1"></textar
 <div id="screen-zoom-hud" class="screen-zoom-hud" aria-hidden="true"></div>
 <div id="screen-placeholder" class="screen-placeholder"><div>{SCREEN_ICON}<p>Connect to a screen-capable listener to see its displays.</p>
 <p class="fine">{hint}</p></div></div>
-<div id="screen-locked" class="screen-overlay" hidden>{locked}</div>
+<div id="screen-locked" class="screen-overlay" hidden><span id="screen-desktop-status">{locked}</span></div>
 {upload_parts if uploads else ""}<div id="screen-toast" class="screen-toast" role="status" hidden></div>
 </div>
 <div id="screen-soft-keys" class="screen-soft-keys" role="toolbar" aria-label="Special keys" hidden>{special}</div>
