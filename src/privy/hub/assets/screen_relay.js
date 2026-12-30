@@ -431,12 +431,6 @@ foreach ($check in 1..12) {
           }
           return;
         }
-        if (message?.type === "state" && !state.painted) {
-          if (message.desktop === "unavailable") {
-            clearTimeout(state.firstTimer);
-            core.progress(state.s, "Desktop locked");
-          } else if (message.desktop === "available") waitForPicture(state);
-        }
       }
       const item = typeof data === "string" ? [1, data] : [2, new Uint8Array(data)];
       if (state.started) core.receive(state.s, ...item);
@@ -494,6 +488,8 @@ foreach ($check in 1..12) {
     function begin(state) {
       state.started = true;
       state.painted = false;
+      state.awaitingRecovery = false;
+      state.failedRecoveries = 0;
       startTimers(state);
       waitForPicture(state);
       for (const item of state.queue.splice(0)) core.receive(state.s, ...item);
@@ -567,6 +563,9 @@ foreach ($check in 1..12) {
     };
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") wake(); });
     window.addEventListener("online", wake);
+    document.getElementById("screen-retry-picture").addEventListener("click", () => {
+      if (live?.started && !live.painted && !live.reconnecting && !live.done) silent(live);
+    });
     wakeDesktop(core, () => live?.s.endpoint.connection);
 
     return {
@@ -582,10 +581,30 @@ foreach ($check in 1..12) {
         return ready;
       },
       start: s => begin(link(s)),
+      desktop(s, message) {
+        const state = links.get(s);
+        if (!state?.started || state.done) return;
+        if (message.desktop === "unavailable") {
+          state.painted = false;
+          clearTimeout(state.firstTimer);
+          core.progress(s, "Waiting for desktop…");
+          // Older listeners announce availability before BitBlt succeeds. Reopen a stuck
+          // capture thread only after repeated failed recoveries, never for a steady lock.
+          if (state.awaitingRecovery && !message.reason && ++state.failedRecoveries >= 2) {
+            silent(state);
+          }
+          state.awaitingRecovery = false;
+        } else if (message.desktop === "available" && !state.painted) {
+          state.awaitingRecovery = true;
+          waitForPicture(state);
+        }
+      },
       painted(s) {
         const state = links.get(s);
         if (!state?.started || state.painted || state.done) return;
         state.painted = state.everPainted = true;
+        state.awaitingRecovery = false;
+        state.failedRecoveries = 0;
         state.attempts = 0;
         clearTimeout(state.firstTimer);
         core.progress(s, null);

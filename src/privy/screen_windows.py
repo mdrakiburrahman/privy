@@ -573,7 +573,7 @@ def desktop_available() -> bool:
         name = ctypes.create_unicode_buffer(256)
         needed = wt.DWORD()
         if not _GetUserObjectInformationW(handle, UOI_NAME, name, ctypes.sizeof(name), ctypes.byref(needed)):
-            return True
+            return False
         return name.value.lower() == "default"
     finally:
         _CloseDesktop(handle)

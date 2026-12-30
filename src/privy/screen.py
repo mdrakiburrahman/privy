@@ -829,6 +829,9 @@ class ScreenSession:
 
     def _input(self, obj: dict[str, Any]) -> None:
         events = parse_events(obj)
+        if self._desktop_locked:
+            self._release_all()
+            return
         seq = obj.get("seq")
         with self._cond:
             if self._settings.view_only:
@@ -990,7 +993,25 @@ class ScreenSession:
         last_change = -math.inf
         next_desktop = self._clock()
         next_displays = next_desktop + DISPLAY_POLL_S
-        desktop_ok = True
+        unavailable = None
+
+        def suspend(reason: str) -> None:
+            nonlocal unavailable
+            self._desktop_locked = True
+            self._safe(self._backend.release_thread)
+            if reason != unavailable:
+                unavailable = reason
+                self._send(
+                    {
+                        "type": "state",
+                        "desktop": "unavailable",
+                        "reason": reason,
+                        "message": "Windows is not providing a picture. Retrying capture."
+                        if reason == "capture"
+                        else "The Windows desktop is inaccessible. Check for a lock or secure prompt.",
+                    }
+                )
+
         capture_s = 0.0
         try:
             while True:
@@ -1000,30 +1021,21 @@ class ScreenSession:
                     geo, settings, key = self._geo, self._settings, self._keyframe
                     self._keyframe = False
                 now = self._clock()
+                if unavailable and now < next_desktop:
+                    with self._cond:
+                        self._cond.wait(next_desktop - now)
+                    continue
                 if now >= next_desktop:
                     next_desktop = now + DESKTOP_POLL_S
-                    available = self._safe(self._backend.desktop_available) is not False
+                    available = self._safe(self._backend.desktop_available)
                     if self._ended.is_set():
                         return
-                    if available != desktop_ok:
-                        desktop_ok = available
-                        self._desktop_locked = not available
-                        self._send(
-                            {
-                                "type": "state",
-                                "desktop": "available" if available else "unavailable",
-                                "message": None
-                                if available
-                                else "The remote desktop is locked or showing a secure screen.",
-                            }
-                        )
-                        if available:
-                            key = True
-                if not desktop_ok:
-                    with self._cond:
-                        self._keyframe = self._keyframe or key
-                        self._cond.wait(DESKTOP_POLL_S)
-                    continue
+                    if not available:
+                        suspend("desktop")
+                        continue
+                    if unavailable:
+                        next_displays = now
+                        key = True
                 if now >= next_displays:
                     next_displays = now + DISPLAY_POLL_S
                     self._check_displays()
@@ -1035,19 +1047,11 @@ class ScreenSession:
                     return
                 try:
                     frame = self._backend.capture(geo.rect)
-                except DesktopUnavailable:
-                    desktop_ok = False
-                    self._desktop_locked = True
+                except DesktopUnavailable as exc:
+                    if unavailable != "capture":
+                        log.debug("Reopening screen capture: %s", exc)
+                    suspend("capture")
                     next_desktop = self._clock() + DESKTOP_POLL_S
-                    with self._cond:
-                        self._keyframe = True
-                    self._send(
-                        {
-                            "type": "state",
-                            "desktop": "unavailable",
-                            "message": "The remote desktop is locked or showing a secure screen.",
-                        }
-                    )
                     continue
                 quality = QUALITIES[settings.quality]
                 if self._ended.is_set():
@@ -1062,6 +1066,10 @@ class ScreenSession:
                 with self._cond:
                     self._last_capture = started
                 if tiles:
+                    if unavailable:
+                        unavailable = None
+                        self._desktop_locked = False
+                        self._send({"type": "state", "desktop": "available", "message": None})
                     last_change = finished
                     with self._cond:
                         self._active_until = max(self._active_until, finished + ACTIVE_S)
@@ -1101,6 +1109,8 @@ class ScreenSession:
         displays = self._safe(self._backend.monitors)
         if not displays or displays == self._displays:
             return
+        # A console/RDP switch can replace the display device without changing its dimensions.
+        self._safe(self._backend.release_thread)
         with self._cond:
             old_rect = self._geo.rect
             self._displays = displays

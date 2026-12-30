@@ -627,6 +627,8 @@
     }
     if (!header.final || !current()) return;
     if (relay && !s.painted) {
+      // A replacement listener connection starts healthy without sending an "available" event.
+      if (!$("screen-locked").hidden) $("screen-locked").hidden = true;
       s.painted = true;
       transport.painted(s);
     }
@@ -674,8 +676,20 @@
         void remoteClipboard(data.text);
         break;
       case "state":
-        $("screen-locked").hidden = data.desktop !== "unavailable";
-        transport.updateResolution?.();
+        if (relay) {
+          if (data.desktop === "unavailable") {
+            if (s.painted && !viewOnly()) releaseRemote();
+            s.painted = false;
+            $("screen-desktop-status").textContent = data.reason === "capture"
+              ? "Windows stopped drawing the screen. Retrying automatically. Restore Windows App if minimized."
+              : "Waiting for the Windows desktop. Restore Windows App, sign in or complete any secure prompt there.";
+            $("screen-locked").hidden = false;
+            controls();
+          }
+          transport.desktop(s, data);
+        } else {
+          $("screen-locked").hidden = data.desktop !== "unavailable";
+        }
         break;
       case "notice":
         toast(data.code === "clipboard_set" ? "Remote clipboard updated." : data.message || data.code);
