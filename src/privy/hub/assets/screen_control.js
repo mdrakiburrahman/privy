@@ -132,6 +132,7 @@
     enable("screen-disconnect", !!s);
     for (const id of transport.locked) enable(id, !s);
     enable("screen-display", live);
+    transport.updateResolution?.();
     for (const id of ["screen-redraw", "screen-clipboard-get", "screen-upload", "screen-minimap-toggle"]) enable(id, live);
     enable("screen-fullscreen", live || fullscreen());
     enable("screen-clipboard-send", live && !viewOnly());
@@ -363,6 +364,7 @@
     if ((s.displays || []).length > 1) options.push(new Option("All displays", "0"));
     $("screen-display").replaceChildren(...options);
     $("screen-display").value = String(s.display);
+    transport.updateResolution?.();
   }
   function resizeCanvas(width, height, keep) {
     if (canvas.width === width && canvas.height === height) return;
@@ -673,6 +675,7 @@
         break;
       case "state":
         $("screen-locked").hidden = data.desktop !== "unavailable";
+        transport.updateResolution?.();
         break;
       case "notice":
         toast(data.code === "clipboard_set" ? "Remote clipboard updated." : data.message || data.code);
@@ -2088,7 +2091,7 @@
 
   transport = relay
     ? window.PrivyScreenRelay.transport({
-      receive, reconnecting, resumed, resumeSettings, controls, message, toast,
+      receive, reconnecting, resumed, resumeSettings, controls, message, toast, controlling,
       ending: reason => ENDINGS[reason] ?? "The listener ended the session.",
       progress(s, text) {
         if (s !== session) return;

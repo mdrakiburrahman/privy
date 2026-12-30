@@ -514,6 +514,49 @@ def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_ma
     run(scenario())
 
 
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_resolution_targets_one_live_display_and_tracks_windows_geometry(site, engine):
+    async def scenario():
+        monitor = Monitor(0, 0, 1024, 768, primary=True, name=r"\\.\DISPLAY12")
+        async with workspace(engine, displays=[monitor, TALL]) as w:
+            page = w.page
+            sent = []
+
+            async def relay_http(route):
+                sent.append(ExecRequest.from_json(route.request.post_data))
+                await route.fulfill(status=200, body="")
+
+            await page.route(f"https://{NAMESPACE}/**", relay_http)
+            await connect(page, site)
+            button = page.locator("#screen-resolution")
+            await async_api.expect(button).to_be_enabled()
+            await page.check("#screen-view-only")
+            await async_api.expect(button).to_be_disabled()
+            await page.uncheck("#screen-view-only")
+            for index in ("0", "2"):
+                await page.select_option("#screen-display", index)
+                await async_api.expect(page.locator("#screen-control")).to_have_attribute(
+                    "data-display", index
+                )
+                await async_api.expect(button).to_be_disabled()
+            assert not sent
+            await page.select_option("#screen-display", "1")
+            async with page.expect_request(f"https://{NAMESPACE}/**"):
+                await button.click()
+            await async_api.expect(button).to_be_enabled()
+            (request,) = sent
+            assert (request.kind, request.mode, request.action) == ("powershell", "subprocess", "exec")
+            assert request.code.endswith("} 12 1024 768 1400 950")
+            w.desktop.displays = [Monitor(0, 0, 1280, 720, True, monitor.name), TALL]
+            await async_api.expect(page.locator("#screen-geometry")).to_contain_text("1280×720")
+            w.desktop.available = False
+            await async_api.expect(button).to_be_disabled()
+            assert len(sent) == 1
+            assert not w.errors
+
+    run(scenario())
+
+
 def test_wake_desktop_is_offered_on_the_locked_notice_sends_one_guarded_request_and_explains_a_timeout(site):
     async def scenario():
         async with workspace("chromium") as w:

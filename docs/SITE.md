@@ -48,8 +48,8 @@ session. See [Turn Screen Control on or off](HUB.md#turn-screen-control-on-or-of
   `wss://<namespace>/$hc/<hybrid-connection>?sb-hc-action=connect&sb-hc-token=…` as a Relay sender.
 - It talks to nothing else. A Content Security Policy allows scripts, styles, and images only from
   the site itself and network connections only to `*.servicebus.windows.net`: the Relay WebSocket,
-  and the one request **Wake desktop** sends. There are no third-party requests, the page refuses to
-  run inside another site's frame, it is marked `noindex`, and it sends no referrer.
+  and requests from **Wake desktop** and **Resolution**. There are no third-party requests, the page
+  refuses to run inside another site's frame, it is marked `noindex`, and it sends no referrer.
 - Anyone with the connection string can see and control that machine, and can run code as the
   listener's user. Treat it like a password. A policy with only the Send right is enough.
 
@@ -77,6 +77,20 @@ its **Stop** button ends the session.
   it without browser bars.
 
 The hub's Screen Control page has the same touch controls.
+
+## Change the Windows resolution
+
+Select one live display, turn off **View only** and select **Resolution**. The site sends a
+PowerShell request like **Wake desktop**. Relay doesn't let the browser read the reply, so the
+picker opens **inside the remote desktop**. It closes after a minute. Choose a size or use **Match
+my screen** to select your screen's pixel dimensions, then select **Apply**. Only modes the Windows
+driver reports are listed. Match is disabled without an exact match; Windows can still reject a
+mode. Zoom and Fit change the view, not the Windows resolution.
+
+Select **Keep changes** within 20 seconds or Windows is asked to restore the previous size, even if
+the browser disconnects. **Revert** does this immediately. The stream follows the new geometry
+automatically. Kept changes are not saved to the registry but remain after disconnect; use
+**Resolution** again to switch back.
 
 ## Wake a disconnected desktop
 
