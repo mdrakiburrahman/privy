@@ -226,7 +226,8 @@ def icon_png(size: int) -> bytes:
 
 def bundle() -> tuple[str, str]:
     """The site's script and stylesheet: the shared Screen Control client with the Relay transport."""
-    script = "\n".join(_asset(name) for name in ("screen_site.js", "screen_relay.js", "screen_control.js"))
+    relay = _asset("screen_relay.js").replace("RESOLUTION_SCRIPT", json.dumps(_asset("resolution.ps1")))
+    script = "\n".join((_asset("screen_site.js"), relay, _asset("screen_control.js")))
     style = CSS + EXEC_PAGE_CSS + SCREEN_BASE_CSS + SCREEN_CSS + SITE_CSS
     return script, style
 

@@ -148,6 +148,7 @@ usually runs at a lower resolution until Windows App connects again.</p>
 <span id="screen-state" role="status">Ready</span>
 <select id="screen-display" class="screen-select" aria-label="Display" title="Display" disabled>
 <option value="">Primary display</option></select>
+{'<button type="button" id="screen-resolution" class="exec-button" disabled>Resolution</button>' if wake else ""}
 <div class="screen-zoom" role="group" aria-label="Zoom">
 <button type="button" id="screen-zoom-out" class="exec-button" data-local aria-label="Zoom out" title="Zoom out" disabled>−</button>
 <button type="button" id="screen-zoom-level" class="exec-button" data-local aria-label="Zoom level" disabled>Fit</button>

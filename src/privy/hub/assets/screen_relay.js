@@ -82,6 +82,65 @@
   const sendUrl = (namespace, entityPath, token) =>
     `https://${namespace}/${entityPath}?sb-hc-action=connect&sb-hc-id=privy&sb-hc-token=${encodeURIComponent(token)}`;
 
+  async function postPowerShell(target, code, timeout, valid) {
+    const token = await signSas(target.namespace, target.entityPath, target.keyName, target.key,
+      Math.floor(Date.now() / 1000) + WAKE_SAS_TTL_S);
+    if (!valid()) return;
+    await fetch(sendUrl(target.namespace, target.entityPath, token), {
+      method: "POST", mode: "no-cors", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
+      headers: {"Content-Type": "text/plain"},
+      body: JSON.stringify({kind: "powershell", code, mode: "subprocess", timeout_s: timeout,
+        action: "exec", protocol_version: 2})
+    });
+  }
+
+  // Relay HTTP replies are opaque. Show the driver's actual choices and run the rollback timer
+  // on the streamed desktop, independent of the browser's connection.
+  const resolutionScript = RESOLUTION_SCRIPT;
+  function resolutionPicker(core, current) {
+    const button = document.getElementById("screen-resolution");
+    const display = document.getElementById("screen-display");
+    let pending = null;
+    function selected() {
+      const s = current()?.s;
+      if (!s || !core.controlling() || !document.getElementById("screen-locked").hidden ||
+          !s.display || display.value !== String(s.display)) return null;
+      const d = s.displays.find(item => item.index === s.display);
+      if (!d || typeof d.name !== "string" || !/^\\\\\.\\DISPLAY[1-9]\d{0,4}$/.test(d.name) ||
+          s.displays.filter(item => item.name === d.name).length !== 1) return null;
+      return d;
+    }
+    function update() {
+      button.disabled = !selected() || pending === current();
+      button.title = button.disabled ? "Requires control of one live Windows display." :
+        "Choose a Windows resolution on the remote desktop";
+    }
+    display.addEventListener("change", update);
+    button.addEventListener("click", async () => {
+      const d = selected(), state = current();
+      if (!d || pending === state) return;
+      const size = [d.width, d.height, Math.round(screen.width * devicePixelRatio),
+        Math.round(screen.height * devicePixelRatio)];
+      if (!size.every(n => Number.isSafeInteger(n) && n > 0 && n <= 65535)) {
+        return core.toast("Can't determine screen dimensions.");
+      }
+      const number = Number(d.name.slice(11));
+      pending = state;
+      update();
+      core.toast("Look for Resolution on the remote desktop. If it doesn't appear, Windows or PowerShell may be unavailable.");
+      try {
+        await postPowerShell(state.s.endpoint.connection, `& {\n${resolutionScript}\n} ${number} ${size.join(" ")}`,
+          120, () => state === current() && selected() === d);
+      } catch {
+        if (state === current()) core.toast("Relay lost contact. Check the remote desktop for the resolution dialog.");
+      } finally {
+        if (pending === state) pending = null;
+        update();
+      }
+    });
+    return update;
+  }
+
   // ---- Wake desktop ----------------------------------------------------------------------------
   // When Windows App disconnects from a VM, Windows stops drawing the session and Screen Control
   // only sees a secure screen. Wake asks the listener to move its own session onto the VM's
@@ -180,14 +239,9 @@ foreach ($check in 1..12) {
       show("waking", "Waking the desktop. It appears here as soon as it's ready, which can take up to a minute…");
       let sent = Infinity;
       try {
-        const token = await signSas(target.namespace, target.entityPath, target.keyName, target.key,
-          Math.floor(Date.now() / 1000) + WAKE_SAS_TTL_S);
-        sent = performance.now();
-        await fetch(sendUrl(target.namespace, target.entityPath, token), {
-          method: "POST", mode: "no-cors", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
-          headers: {"Content-Type": "text/plain"},
-          body: JSON.stringify({kind: "powershell", code: WAKE_COMMAND, mode: "subprocess", timeout_s: WAKE_EXEC_TIMEOUT_S,
-            action: "exec", protocol_version: 2})
+        await postPowerShell(target, WAKE_COMMAND, WAKE_EXEC_TIMEOUT_S, () => {
+          sent = performance.now();
+          return connection() === target && !viewOnly.checked;
         });
       } catch (error) {
         // A reply that fails long after sending is the Relay giving up on a slow listener, not a lost request.
@@ -516,6 +570,7 @@ foreach ($check in 1..12) {
     wakeDesktop(core, () => live?.s.endpoint.connection);
 
     return {
+      updateResolution: resolutionPicker(core, () => live),
       locked: ["screen-connection", "screen-remember"],
       ready: () => field.value.trim() !== "",
       target,
