@@ -166,7 +166,8 @@ class FakeRelay:
             else:
                 route.send(json.dumps({"type": "error", "code": fault, "message": fault}))
                 return
-        threading.Thread(target=self.manager.serve, args=(channel,), daemon=True).start()
+        channel.worker = threading.Thread(target=self.manager.serve, args=(channel,), daemon=True)
+        channel.worker.start()
 
     async def drop(self) -> None:
         """The network goes away: the socket closes without the listener saying goodbye."""
@@ -539,6 +540,10 @@ def test_one_connect_survives_prolonged_picture_loss_and_restores_control(site):
                 await received(relay.channels[-1], {"type": "refresh"})
                 await page.clock.fast_forward(19000)
                 await async_api.expect(status).to_have_text("Reconnecting…")
+                # The browser clock jumps, but the real listener thread still has to release the viewer ID.
+                worker = relay.channels[-1].worker
+                await asyncio.to_thread(worker.join, 5)
+                assert not worker.is_alive()
                 await page.clock.fast_forward(8100)
             await wait_frames(page, 1)
             assert len(relay.channels) == 9 and relay.manager.active_sessions == 1
