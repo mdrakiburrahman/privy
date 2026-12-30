@@ -175,8 +175,30 @@ def test_capture_recovers_on_fresh_device_before_advertising_control(monkeypatch
     assert viewer.expect("state")["desktop"] == "available"
     header, _ = viewer.update()
     assert header["key"] and header["epoch"] == geometry["epoch"]
+    viewer.send(type="ack", seq=header["seq"] + 1)
+    viewer.input(*click(20, 25), epoch=geometry["epoch"])
+    viewer.send(type="ping", t=1)
+    viewer.expect("pong")
+    assert not presses(desktop.events)
+    viewer.send(type="ack", seq=header["seq"])
     viewer.input(*click(30, 45), epoch=geometry["epoch"])
     desktop.wait_for(lambda events: ("left", (30, 45)) in presses(events))
+    viewer.close()
+
+
+def test_display_loss_releases_held_input_without_a_viewer_command(monkeypatch):
+    monkeypatch.setattr("privy.screen.DESKTOP_POLL_S", 0.05)
+    desktop = SyntheticDesktop()
+    viewer = Viewer(manager_for(desktop))
+    viewer.update()
+    viewer.input({"t": "key", "code": "ShiftLeft", "down": True}, click(30, 45)[0])
+    desktop.wait_for(lambda _: desktop.pressed_keys and desktop.pressed_buttons)
+    desktop.available = False
+    assert viewer.expect("state")["reason"] == "desktop"
+    desktop.wait_for(lambda _: not desktop.pressed_keys and not desktop.pressed_buttons)
+    viewer.send(type="clipboard", text="paused")
+    assert viewer.expect("notice")["code"] == "desktop_unavailable"
+    assert desktop.clipboard == "synthetic clipboard"
     viewer.close()
 
 

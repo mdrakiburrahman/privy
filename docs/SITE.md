@@ -100,9 +100,12 @@ The site has no machine list, leases, or file upload: uploading needs the hub's 
 jobs. It holds one Relay WebSocket per session. The toolbar shows whether the page is connecting,
 waiting for the listener, or waiting for a picture. If the first picture stalls, the site asks for a
 fresh capture, then automatically reconnects with up to eight seconds between attempts, keeping the
-display, zoom, and settings. Input stays off until a picture arrives. A locked desktop waits for
-unlock rather than reconnecting. **Disconnect** cancels retries. A refusal, a full listener, or
-**Stop** at the machine ends the attempt; select **Connect** to start again.
+display, zoom, and settings. When Windows suspends display updates or locks the desktop, the site
+keeps the connection open, clears the old picture, and pauses input. The listener retries capture on
+the same stream. Control resumes automatically after a fresh picture is displayed; a connected
+listener cannot supply live frames while Windows withholds them. **Disconnect** cancels retries. A
+refusal, a full listener, or **Stop** at the machine ends the attempt; select **Connect** to start
+again.
 
 ## Build and deploy
 

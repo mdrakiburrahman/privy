@@ -451,10 +451,10 @@ class ScreenBridge:
             if not duplicate:
                 screen.input_seq = seq
         if not duplicate:
-            if events:
-                self._send(screen, {"type": "input", "epoch": epoch, "seq": seq, "events": events})
             if ack is not None:
                 self._send(screen, {"type": "ack", "seq": ack})
+            if events:
+                self._send(screen, {"type": "input", "epoch": epoch, "seq": seq, "events": events})
         return HttpResponse(200, {"ok": True, "duplicate": duplicate}, quiet=True)
 
     def _control(self, screen: _Screen, args: dict[str, Any]) -> HttpResponse:

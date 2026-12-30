@@ -387,8 +387,8 @@
       stopPictureTimers(state);
       for (const timer of state.timers.splice(0)) clearInterval(timer);
     }
-    function waitForPicture(state) {
-      core.progress(state.s, "Waiting for picture…");
+    function waitForPicture(state, recovering = false) {
+      if (!recovering) core.progress(state.s, "Waiting for picture…");
       stopPictureTimers(state);
       const ws = state.ws;
       state.refreshTimer = setTimeout(() => {
@@ -412,8 +412,6 @@
     function begin(state) {
       state.started = true;
       state.painted = false;
-      state.awaitingRecovery = false;
-      state.failedRecoveries = 0;
       startTimers(state);
       waitForPicture(state);
       for (const item of state.queue.splice(0)) core.receive(state.s, ...item);
@@ -502,24 +500,17 @@
         if (message.desktop === "unavailable") {
           state.painted = false;
           stopPictureTimers(state);
-          core.progress(s, "Waiting for desktop…");
-          // Older listeners announce availability before BitBlt succeeds. Reopen a stuck
-          // capture thread only after repeated failed recoveries, never for a steady lock.
-          if (state.awaitingRecovery && !message.reason && ++state.failedRecoveries >= 2) {
-            silent(state);
-          }
-          state.awaitingRecovery = false;
+          core.progress(s, message.reason === "desktop" ? "Waiting for desktop…" : "Waiting for picture…");
         } else if (message.desktop === "available" && !state.painted) {
-          state.awaitingRecovery = true;
-          waitForPicture(state);
+          // Legacy listeners announce availability before each capture attempt. Another
+          // unavailable cancels this watchdog; only a missing picture after recovery is a stall.
+          waitForPicture(state, true);
         }
       },
       painted(s) {
         const state = links.get(s);
         if (!state?.started || state.painted || state.done) return;
         state.painted = true;
-        state.awaitingRecovery = false;
-        state.failedRecoveries = 0;
         state.attempts = 0;
         stopPictureTimers(state);
         core.progress(s, null);
@@ -527,8 +518,8 @@
       input(s, body) {
         const state = links.get(s);
         if (!state?.started || !open(state.ws)) return Promise.resolve();
-        if (body.events.length) sendJson(state, {type: "input", epoch: body.epoch, seq: body.seq, events: body.events});
         if (body.ack != null) sendJson(state, {type: "ack", seq: body.ack});
+        if (body.events.length) sendJson(state, {type: "input", epoch: body.epoch, seq: body.seq, events: body.events});
         // At most one input message per frame: pointer moves made meanwhile merge into the next.
         return new Promise(resolve => setTimeout(resolve, INPUT_GAP_MS));
       },

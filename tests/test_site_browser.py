@@ -29,7 +29,7 @@ from privy import _relay
 from privy._wschannel import ChannelClosed
 from privy.hub.screen_site import build_site
 from privy.protocol import ExecRequest
-from privy.screen import Monitor, ScreenManager
+from privy.screen import DisplayInterrupted, Monitor, ScreenManager
 
 async_api = pytest.importorskip("playwright.async_api", reason="optional browser checks require playwright")
 
@@ -559,10 +559,53 @@ def test_one_connect_survives_prolonged_picture_loss_and_restores_control(site):
     run(scenario())
 
 
-@pytest.mark.parametrize("recovery", ["network", "legacy"])
-def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_machine_does_not(
-    site, recovery
-):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_display_interruption_keeps_one_stream_until_control_recovers(site, legacy, monkeypatch):
+    monkeypatch.setattr("privy.screen.DESKTOP_POLL_S", 0.1)
+
+    async def scenario():
+        async with workspace("chromium") as w:
+            page, desktop, relay = w.page, w.desktop, w.relay
+            await page.clock.install()
+            await connect(page, site)
+            channel = relay.channels[0]
+            capture = desktop.capture
+            interrupted = threading.Event()
+
+            def grab(rect):
+                if interrupted.is_set():
+                    raise DisplayInterrupted("display surface suspended")
+                return capture(rect)
+
+            monkeypatch.setattr(desktop, "capture", grab)
+            interrupted.set()
+            notice = page.locator("#screen-locked")
+            await async_api.expect(notice).to_contain_text("Waiting for Windows")
+            frames = int((await dataset(page))["frames"])
+            for _ in range(8):
+                if legacy:
+                    for state in ("available", "unavailable"):
+                        channel.send(json.dumps({"type": "state", "desktop": state}))
+                await asyncio.sleep(0.1)
+                await page.clock.fast_forward(10000)
+            assert len(relay.channels) == 1 and not channel.closed
+            assert int((await dataset(page))["frames"]) == frames
+            assert await page.is_disabled("#screen-soft-keyboard")
+            assert await page.locator("#screen-canvas").evaluate(
+                "c => c.getContext('2d').getImageData(0,0,c.width,c.height).data.every((v,i) => i%4===3 || !v)"
+            )
+            assert not presses(desktop.events)
+            interrupted.clear()
+            await wait_frames(page, frames + 1)
+            await async_api.expect(notice).to_be_hidden()
+            await page.mouse.click(*await canvas_point(page, WIDE, 800, 300))
+            await events_until(desktop, lambda events: ("left", (800, 300)) in presses(events))
+            assert len(relay.channels) == 1 and not w.errors
+
+    run(scenario())
+
+
+def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_machine_does_not(site):
     async def scenario():
         async with workspace("chromium") as w:
             page, desktop, relay = w.page, w.desktop, w.relay
@@ -576,12 +619,7 @@ def test_a_dropped_connection_reconnects_with_the_same_view_and_a_stop_at_the_ma
             await async_api.expect(notice).to_be_visible()
             await async_api.expect(page.locator("#screen-soft-keyboard")).to_be_disabled()
             desktop.available = True
-            if recovery == "legacy":
-                for _ in range(2):
-                    for state in ("available", "unavailable"):
-                        relay.channels[0].send(json.dumps({"type": "state", "desktop": state}))
-            else:
-                await relay.drop()
+            await relay.drop()
             await page.wait_for_function(
                 "() => document.querySelector('#screen-control').dataset.state === 'reconnecting'"
             )
