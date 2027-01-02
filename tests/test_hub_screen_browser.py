@@ -182,6 +182,38 @@ def test_each_display_renders_and_input_lands_where_it_was_aimed(screen_browser)
     assert not errors
 
 
+def test_scroll_pad_sends_each_direction_to_the_clicked_window_and_stops_in_view_only(screen_browser):
+    page, desktop, _, _, errors = screen_browser
+    connect(page)
+    position, landed = aim(page, PRIMARY, (320, 180))
+    page.mouse.click(*position)
+    desktop.wait_for(lambda events: presses(events))
+
+    def wheels(events):
+        return [(e[1], e[2], e[3]) for e in events if e[0] == "wheel"]
+
+    for direction, expected in (
+        ("down", (0, 240)),
+        ("up", (0, -240)),
+        ("left", (-240, 0)),
+        ("right", (240, 0)),
+    ):
+        count = len(wheels(desktop.events))
+        page.click(f"[data-scroll={direction}]")
+        desktop.wait_for(lambda events, count=count: len(wheels(events)) > count)
+        dx, dy, where = wheels(desktop.events)[count]
+        assert (dx, dy) == expected
+        assert abs(where[0] - landed[0]) <= 2 and abs(where[1] - landed[1]) <= 2
+
+    page.check("#screen-view-only")
+    page.wait_for_function("() => document.querySelector('[data-scroll=down]').disabled")
+    count = len(desktop.events)
+    page.locator("#screen-scroll-stick").dispatch_event("keydown", {"key": "ArrowDown"})
+    time.sleep(0.5)
+    assert desktop.events[count:] == []
+    assert not errors
+
+
 def test_view_only_blocks_input_and_leaving_focus_releases_held_keys(screen_browser):
     page, desktop, manager, _, errors = screen_browser
     connect(page)

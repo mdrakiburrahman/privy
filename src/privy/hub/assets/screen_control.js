@@ -7,6 +7,7 @@
   const panel = $("screen-panel"), bar = $("screen-bar"), viewport = $("screen-viewport"), content = $("screen-content");
   const pointer = $("screen-cursor"), minimap = $("screen-minimap"), minimapCanvas = $("screen-minimap-canvas");
   const minimapView = $("screen-minimap-view"), minimapCursor = $("screen-minimap-cursor"), hud = $("screen-zoom-hud");
+  const scrollPad = $("screen-scroll"), scrollStick = $("screen-scroll-stick");
   const context = canvas.getContext("2d", {alpha: false, desynchronized: true});
   const minimapContext = minimapCanvas.getContext("2d", {alpha: false});
   const decoder = new TextDecoder();
@@ -50,7 +51,8 @@
   const PAN = {left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1]};
   const owner = randomToken();
   const prefs = {
-    display: null, minimap: stored("minimap", true), autohide: stored("autohide", false), direct: stored("direct", false)
+    display: null, minimap: stored("minimap", true), autohide: stored("autohide", false), direct: stored("direct", false),
+    scroll: stored("scroll", true)
   };
   const view = {zoom: null};
   let targets = relay ? [] : JSON.parse($("screen-data").dataset.targets);
@@ -60,7 +62,7 @@
   let glide = null, hold = null, mapDrag = null, panDrag = null, viewFrame = 0, hudTimer = null, wheelZoom = 0;
   let minimapAt = 0, minimapTimer = null, revealed = false, revealTimer = null, hideTimer = null, hideDue = 0;
   let pageScroll = null;
-  let gesture = null, lastTap = null, softKeys = false, lastPointer = "mouse";
+  let scrolling = null, stick = null, aimTimer = null;  let gesture = null, lastTap = null, softKeys = false, lastPointer = "mouse";
   let typingView = null;
   const touches = new Map(), sticky = new Set();
 
@@ -139,6 +141,8 @@
     enable("screen-fullscreen", live || fullscreen());
     enable("screen-clipboard-send", controlling());
     enable("screen-soft-keyboard", controlling());
+    enable("screen-scroll-toggle", live);
+    refreshScroll();
     pointerButtons();
     for (const button of root.querySelectorAll("[data-keys], [data-key], [data-mod]")) button.disabled = !controlling();
     const touchMode = $("screen-touch-mode");
@@ -161,10 +165,10 @@
         : "View only: nothing reaches the remote machine. Ctrl+scroll zooms; drag the picture to pan."
       : coarse()
         ? (prefs.direct
-          ? "Tap to click where you touch, hold to right-click, drag with two fingers to scroll, pinch to zoom."
-          : relay ? "Drag to move the pointer, tap to click, hold or tap with two fingers to right-click, drag with two to scroll."
-            : "Drag to move the pointer, tap to click, tap with two fingers to right-click, drag with two to scroll.")
-        : "Click the screen to send mouse and keyboard input. Zoom with − and +; drag the minimap or use the arrows to pan.";
+          ? "Tap to click where you touch, hold to right-click, drag with two fingers or use the scroll pad to scroll, pinch to zoom."
+          : relay ? "Drag to move the pointer, tap to click, hold or tap with two fingers to right-click, drag with two or use the scroll pad to scroll."
+            : "Drag to move the pointer, tap to click, tap with two fingers to right-click, drag with two or use the scroll pad to scroll.")
+        : "Click the screen to send mouse and keyboard input. Scroll with the wheel or the scroll pad. Zoom with − and +; drag the minimap or use the arrows to pan.";
     refreshZoomControls();
   }
   function setState(state, text) {
@@ -389,6 +393,7 @@
     if (geometry.displays) s.displays = geometry.displays;
     const after = remoteRect(s);
     const same = !!before && !!after && ["left", "top", "width", "height"].every(key => before[key] === after[key]);
+    if (before && (!same || previousDisplay !== s.display)) s.aim = null;
     if (relay && before && (!same || previousDisplay !== s.display)) {
       s.lastClick = s.pad = null;
       endGesture();
@@ -474,7 +479,7 @@
     s.outbox = [];
     s.inbox = [];
     s.ack = null;
-    s.pad = null;
+    s.pad = s.aim = null;
     if (s.paste) { clearTimeout(s.paste.timer); s.paste = null; }
     s.pressed.clear();
     s.buttons.clear();
@@ -698,7 +703,7 @@
                 return !item.event;
               });
               if (!viewOnly()) releaseRemote();
-              s.pad = s.lastClick = null;
+              s.pad = s.lastClick = s.aim = null;
               context.clearRect(0, 0, canvas.width, canvas.height);
               minimapContext.clearRect(0, 0, minimapCanvas.width, minimapCanvas.height);
             }
@@ -1152,6 +1157,7 @@
     const s = session, button = BUTTONS[event.button];
     if (!button || s.buttons.has(button) === down) return;
     if (down && button === "left") rememberClick(point(event));
+    if (down) setAim(point(event));
     (down ? s.buttons.add : s.buttons.delete).call(s.buttons, button);
     send({t: down ? "down" : "up", b: button, ...point(event)});
   }
@@ -1186,6 +1192,7 @@
     }
     if (!controlling()) return;
     send({t: "move", ...point(event)});
+    restAim(event);
     if (event.button > -1 && BUTTONS[event.button]) pressButton(event, (event.buttons & BUTTON_MASKS[event.button]) !== 0);
   });
   canvas.addEventListener("lostpointercapture", () => { if (panDrag) { panDrag = null; placeCursor(); } });
@@ -1196,6 +1203,7 @@
     if (session && event.pointerType !== "touch") { session.pointerInside = true; placeCursor(); }
   });
   canvas.addEventListener("pointerleave", event => {
+    if (event.pointerType !== "touch") clearTimeout(aimTimer);
     if (session && event.pointerType !== "touch") { session.pointerInside = false; placeCursor(); }
   });
   for (const name of ["mousedown", "mouseup", "contextmenu", "auxclick", "dblclick", "dragstart", "selectstart"]) {
@@ -1214,6 +1222,11 @@
     }
     if (!controlling()) return;
     event.preventDefault();
+    const at = point(event);
+    setAim(at);
+    forwardWheel(event, at);
+  }, {passive: false});
+  function forwardWheel(event, at) {
     const scale = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 360 : 1.2;
     const wheel = session.wheel;
     wheel.x += event.deltaX * scale;
@@ -1222,8 +1235,153 @@
     if (!dx && !dy) return;
     wheel.x -= dx;
     wheel.y -= dy;
-    send({t: "wheel", dx: clampWheel(dx), dy: clampWheel(dy), ...point(event)});
+    send({t: "wheel", dx: clampWheel(dx), dy: clampWheel(dy), ...at});
+  }
+
+  // ---- scroll pad ----------------------------------------------------------------------------
+  // Real wheel input for the remote window under the pointer, without aiming at a scrollbar.
+  // Windows gives a wheel event to the window under the pointer, so each event carries the
+  // remote point to aim at; it never scrolls this page. The aim is where the user last clicked,
+  // touched, scrolled, or let the pointer rest, because a mouse must cross the screen to reach the
+  // pad and would otherwise leave the remote pointer over whatever it passed last.
+  const SCROLL_STEP = 240, SCROLL_HOLD_MS = 350, SCROLL_TICK_MS = 40, AIM_REST_MS = 200;
+  const SCROLL_KEY_SPEED = [1000, 4800], SCROLL_STICK_SPEED = 4800, STICK_REACH = 36, STICK_DEAD = 5, STICK_SHOWN = 10;
+  const SCROLL_DIRECTIONS = {up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0]};
+  const canScroll = () => controlling() && session.phase === "live";
+  function setAim(p) {
+    if (session) session.aim = {fx: (p.x + 0.5) / canvas.width, fy: (p.y + 0.5) / canvas.height};
+  }
+  function restAim(event) {
+    clearTimeout(aimTimer);
+    const {clientX, clientY} = event;
+    aimTimer = setTimeout(() => { if (controlling()) setAim(pointAt(clientX, clientY)); }, AIM_REST_MS);
+  }
+  // Without a click or a resting pointer yet, the aim is the remote pointer, pinned so that repeated
+  // scrolling does not creep when the remote reports its position back in slightly coarser pixels.
+  function remoteAim(s) {
+    if (!s.aim) {
+      const data = s.cursor;
+      if (data?.visible && data.epoch === s.epoch) {
+        setAim({x: clamp(data.x, 0, canvas.width - 1), y: clamp(data.y, 0, canvas.height - 1)});
+      } else {
+        const port = viewport.getBoundingClientRect();
+        setAim(pointAt(port.left + port.width / 2, port.top + port.height / 2));
+      }
+    }
+    return {
+      x: clamp(Math.floor(s.aim.fx * canvas.width), 0, canvas.width - 1),
+      y: clamp(Math.floor(s.aim.fy * canvas.height), 0, canvas.height - 1)
+    };
+  }
+  function wheelAt(dx, dy) {
+    if (!canScroll() || (!dx && !dy)) return;
+    send({t: "wheel", dx: clampWheel(dx), dy: clampWheel(dy), ...remoteAim(session)});
+  }
+  function stopScroll(pointerId) {
+    if (!scrolling || (pointerId !== undefined && scrolling.pointerId !== pointerId)) return;
+    clearInterval(scrolling.timer);
+    scrolling = null;
+    if (stick) {
+      stick = null;
+      scrollStick.classList.remove("dragging");
+      scrollStick.firstElementChild.style.transform = "";
+    }
+  }
+  // Keeps scrolling at the speed `velocity` reports (wheel units per second) until stopScroll.
+  function runScroll(velocity, pointerId) {
+    stopScroll();
+    const motion = {x: 0, y: 0, last: performance.now(), timer: 0, pointerId};
+    motion.timer = setInterval(() => {
+      if (!canScroll()) { stopScroll(); return; }
+      const now = performance.now(), dt = Math.min(0.2, (now - motion.last) / 1000), [vx, vy] = velocity(now);
+      motion.last = now;
+      motion.x += vx * dt;
+      motion.y += vy * dt;
+      const dx = Math.trunc(motion.x), dy = Math.trunc(motion.y);
+      motion.x -= dx;
+      motion.y -= dy;
+      wheelAt(dx, dy);
+    }, SCROLL_TICK_MS);
+    scrolling = motion;
+  }
+  function refreshScroll() {
+    const live = active(session) && !canvas.hidden, on = canScroll();
+    scrollPad.hidden = !live || !prefs.scroll;
+    scrollPad.title = live && !on
+      ? viewOnly() ? "View only: turn it off to scroll the remote window." : "Waiting for the remote screen."
+      : "";
+    for (const button of scrollPad.querySelectorAll("button")) button.disabled = !on;
+    $("screen-scroll-toggle").setAttribute("aria-pressed", String(prefs.scroll));
+    if (!on) stopScroll();
+  }
+  for (const button of scrollPad.querySelectorAll("[data-scroll]")) {
+    const [ux, uy] = SCROLL_DIRECTIONS[button.dataset.scroll];
+    button.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || !canScroll()) return;
+      event.preventDefault();
+      try { button.setPointerCapture(event.pointerId); } catch {}
+      wheelAt(ux * SCROLL_STEP, uy * SCROLL_STEP);
+      // A click is one step; holding keeps going, starting gently and speeding up.
+      const begun = performance.now() + SCROLL_HOLD_MS, [slow, fast] = SCROLL_KEY_SPEED;
+      runScroll(now => {
+        const speed = now < begun ? 0 : Math.min(fast, slow + (now - begun) * 2.2);
+        return [ux * speed, uy * speed];
+      }, event.pointerId);
+    });
+    for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      button.addEventListener(name, event => stopScroll(event.pointerId));
+    }
+    button.addEventListener("click", event => { if (event.detail === 0) wheelAt(ux * SCROLL_STEP, uy * SCROLL_STEP); });
+  }
+  // The stick scrolls faster the further it is dragged from where it was grabbed, in any direction.
+  function stickVelocity() {
+    let {x, y} = stick;
+    const reach = Math.hypot(x, y);
+    if (reach <= STICK_DEAD) return [0, 0];
+    // A nearly straight drag stays on its axis instead of drifting sideways.
+    if (Math.abs(y) < Math.abs(x) * 0.35) y = 0;
+    else if (Math.abs(x) < Math.abs(y) * 0.35) x = 0;
+    const along = Math.hypot(x, y), force = clamp((reach - STICK_DEAD) / (STICK_REACH - STICK_DEAD), 0, 1) ** 1.7;
+    return [x / along * force * SCROLL_STICK_SPEED, y / along * force * SCROLL_STICK_SPEED];
+  }
+  scrollStick.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || !canScroll()) return;
+    event.preventDefault();
+    try { scrollStick.setPointerCapture(event.pointerId); } catch {}
+    runScroll(() => (stick ? stickVelocity() : [0, 0]), event.pointerId);
+    stick = {x0: event.clientX, y0: event.clientY, x: 0, y: 0};
+    scrollStick.classList.add("dragging");
+  });
+  scrollStick.addEventListener("pointermove", event => {
+    if (!stick || scrolling?.pointerId !== event.pointerId) return;
+    stick.x = event.clientX - stick.x0;
+    stick.y = event.clientY - stick.y0;
+    const reach = Math.hypot(stick.x, stick.y), shown = Math.min(STICK_SHOWN, reach * STICK_SHOWN / STICK_REACH);
+    scrollStick.firstElementChild.style.transform = reach
+      ? `translate(${stick.x / reach * shown}px, ${stick.y / reach * shown}px)` : "";
+  });
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    scrollStick.addEventListener(name, event => stopScroll(event.pointerId));
+  }
+  scrollStick.addEventListener("keydown", event => {
+    const direction = {ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right"}[event.key];
+    if (!direction || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    const [ux, uy] = SCROLL_DIRECTIONS[direction];
+    wheelAt(ux * SCROLL_STEP, uy * SCROLL_STEP);
+  });
+  // The wheel or a trackpad over the pad scrolls the remote window, not this page.
+  scrollPad.addEventListener("wheel", event => {
+    if (!active(session)) return;
+    event.preventDefault();
+    if (canScroll()) forwardWheel(event, remoteAim(session));
   }, {passive: false});
+  $("screen-scroll-toggle").addEventListener("click", () => {
+    prefs.scroll = !prefs.scroll;
+    store("scroll", prefs.scroll);
+    refreshScroll();
+  });
+  for (const name of ["pointerup", "pointercancel"]) window.addEventListener(name, event => stopScroll(event.pointerId));
 
   // ---- touch ---------------------------------------------------------------------------------
   // Touchpad mode (the default) drives the remote pointer like a laptop touchpad: drag to move
@@ -1270,6 +1428,7 @@
     s.pad.fy = clamp(s.pad.fy + dy * gain / box.height, 0, 1);
     const p = padPoint(s);
     send({t: "move", ...p});
+    setAim(p);
     s.cursor = {...(s.cursor || {shape: "default"}), x: p.x, y: p.y, visible: true, epoch: s.epoch};
     followPointer(p);
     placeCursor();
@@ -1287,6 +1446,7 @@
   }
   function clickAt(p, button = "left") {
     if (button === "left") rememberClick(p);
+    setAim(p);
     send({t: "move", ...p});
     send({t: "down", b: button, ...p});
     send({t: "up", b: button, ...p});
@@ -1350,6 +1510,7 @@
     if (gesture.kind !== "direct") return;
     if (!gesture.moved && gesture.inside) {
       const start = pointAt(finger.x0, finger.y0);
+      setAim(start);
       send({t: "move", ...start});
       send({t: "down", b: "left", ...start});
       s.buttons.add("left");
@@ -1438,7 +1599,9 @@
     if (!wx && !wy) return;
     wheel.x -= wx;
     wheel.y -= wy;
-    send({t: "wheel", dx: clampWheel(wx), dy: clampWheel(wy), ...(prefs.direct ? pointAt(m.x, m.y) : padPoint(s))});
+    const at = prefs.direct ? pointAt(m.x, m.y) : padPoint(s);
+    setAim(at);
+    send({t: "wheel", dx: clampWheel(wx), dy: clampWheel(wy), ...at});
   }
   function endTwo(now, cancelled) {
     const s = session;
@@ -1518,6 +1681,7 @@
   }
   function releaseRemote() {
     if (relay) endGesture();
+    stopScroll();
     const s = session;
     if (!active(s)) return;
     if (s.paste) { clearTimeout(s.paste.timer); s.paste = null; }
@@ -1980,7 +2144,7 @@
   $("screen-minimap-toggle").addEventListener("click", () => setMinimap(!prefs.minimap));
   $("screen-minimap-hide").addEventListener("click", () => setMinimap(false));
   // View controls never take keyboard focus from the remote screen.
-  for (const element of panel.querySelectorAll("[data-local], .screen-pan, .screen-minimap")) {
+  for (const element of panel.querySelectorAll("[data-local], .screen-pan, .screen-minimap, .screen-scroll")) {
     element.addEventListener("mousedown", event => event.preventDefault());
   }
   for (const button of stage.querySelectorAll(".screen-pan")) {

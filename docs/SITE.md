@@ -62,6 +62,9 @@ its **Stop** button ends the session.
 
 - **Right-click** and **Double-click** act at the remote pointer in either touch mode. Move the
   pointer first, then tap the button beside the session name.
+- **Scroll pad** (bottom-left of the screen) scrolls the window under the remote pointer: tap an
+  arrow for a step, hold it to keep going, or drag the round stick in any direction. Tap the window
+  you want first, or move the touchpad pointer onto it. **Scroll pad** in the toolbar hides it.
 - **Touchpad** (the default) uses the screen like a laptop touchpad: drag to move the pointer, tap
   to click, tap twice to double-click, tap and then touch again and drag to drag, hold or tap with
   two fingers to right-click at the pointer, and drag with two fingers to scroll.
@@ -79,6 +82,24 @@ its **Stop** button ends the session.
   it without browser bars.
 
 The hub's Screen Control page has the same touch controls.
+
+## Scroll a remote window
+
+The scroll pad in the bottom-left corner of the screen scrolls the remote window without aiming at
+its little scrollbars, with a mouse, a touch screen, or the keyboard. It sends real vertical and
+horizontal wheel input to the window under the remote pointer, never to this page.
+
+- **Arrows** scroll one step. Hold one to keep scrolling, faster the longer you hold.
+- **Stick** (the round middle button): drag it in any direction. The further you drag, the faster it
+  scrolls; a nearly straight drag stays on its axis, and letting go stops it. With the stick
+  focused, the arrow keys scroll a step.
+- **Wheel or trackpad** over the pad scrolls the remote window too, and the page does not move. Over
+  the remote screen itself, the wheel and trackpad already scroll vertically and horizontally.
+- **Which window:** the one at the place you last clicked, touched, scrolled, or let the pointer
+  rest on for a moment (or the remote pointer, before any of those). Crossing the picture to reach
+  the pad doesn't change it, so click the window first, then use the pad.
+- **View only** turns the pad off, and **Scroll pad** in the toolbar hides it. Buttons keep the
+  remote screen's keyboard focus, so typing still goes there.
 
 ## Change the Windows resolution
 

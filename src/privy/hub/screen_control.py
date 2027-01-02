@@ -30,6 +30,7 @@ PIN_ICON = _icon('<path d="M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6Z"/><path d="M12 14v7"/
 ENTER_FULL_ICON = _icon('<path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/>', "screen-full-enter")
 EXIT_FULL_ICON = _icon('<path d="M9 4v5H4m11-5v5h5M9 20v-5H4m11 5v-5h5"/>', "screen-full-exit")
 CHEVRON_ICON = _icon('<path d="m14.5 6-6 6 6 6"/>')
+MOUSE_ICON = _icon('<rect x="6.5" y="3" width="11" height="18" rx="5.5"/><path d="M12 7v3.5"/>')
 
 
 def _asset(name: str) -> str:
@@ -112,6 +113,21 @@ def panel(*, uploads: bool, resolution: bool = False, pointer_buttons: bool = Fa
         f"hidden>{CHEVRON_ICON}</button>"
         for name in ("left", "right", "up", "down")
     )
+
+    def scroll_key(name: str) -> str:
+        return (
+            f'<button type="button" class="screen-scroll-key" data-scroll="{name}" aria-label="Scroll {name}" '
+            f'title="Scroll {name}: click for a step, hold to keep scrolling" disabled>{CHEVRON_ICON}</button>'
+        )
+
+    scroll = (
+        '<div id="screen-scroll" class="screen-scroll" role="group" aria-label="Scroll the remote window" hidden>'
+        f"{scroll_key('up')}{scroll_key('left')}"
+        '<button type="button" id="screen-scroll-stick" class="screen-scroll-stick" aria-label="Scroll stick" '
+        'title="Drag in any direction to scroll; the further you drag, the faster. Arrow keys scroll a step." '
+        "disabled><span></span></button>"
+        f"{scroll_key('right')}{scroll_key('down')}</div>"
+    )
     upload_button = '<button type="button" id="screen-upload" class="exec-button" disabled>Upload…</button>\n'
     clicks = """<span class="screen-toolbar screen-clicks" role="group" aria-label="Remote pointer">
 <button type="button" id="screen-right-click" class="exec-button" data-local disabled title="Right-click at the remote pointer">Right-click</button>
@@ -145,6 +161,8 @@ def panel(*, uploads: bool, resolution: bool = False, pointer_buttons: bool = Fa
 <button type="button" id="screen-zoom-in" class="exec-button" data-local aria-label="Zoom in" title="Zoom in" disabled>+</button></div>
 <button type="button" id="screen-minimap-toggle" class="exec-button" data-local aria-pressed="true"
  title="Show or hide the minimap while you're zoomed in" disabled>{MAP_ICON}Minimap</button>
+<button type="button" id="screen-scroll-toggle" class="exec-button" data-local aria-pressed="true"
+ title="Show or hide the scroll pad that scrolls the remote window under the pointer" disabled>{MOUSE_ICON}Scroll pad</button>
 <label class="screen-check"><input type="checkbox" id="screen-view-only"> View only</label>
 <button type="button" id="screen-touch-mode" class="exec-button" data-local aria-pressed="false" hidden>{TOUCH_ICON}<span>Touchpad</span></button>
 <button type="button" id="screen-soft-keyboard" class="exec-button" aria-pressed="false" title="Type on the remote machine" hidden disabled>{KEYBOARD_ICON}<span>Keyboard</span></button>
@@ -163,6 +181,7 @@ def panel(*, uploads: bool, resolution: bool = False, pointer_buttons: bool = Fa
 <textarea id="screen-keyboard" class="screen-keyboard" aria-label="Remote keyboard" autocomplete="off"
 autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1"></textarea>
 {pans}
+{scroll}
 <div id="screen-minimap" class="screen-minimap" role="group" aria-label="Minimap" hidden>
 <div class="screen-minimap-frame"><canvas id="screen-minimap-canvas" width="1" height="1" aria-hidden="true"></canvas>
 <div id="screen-minimap-view" class="screen-minimap-view"></div>
@@ -271,6 +290,24 @@ box-shadow:0 4px 16px #0008;backdrop-filter:blur(6px);transition:opacity .15s,tr
 .screen-pan[data-pan="right"]{right:12px;top:calc(50% - 17px)}.screen-pan[data-pan="right"] svg{transform:rotate(180deg)}
 .screen-pan[data-pan="up"]{top:12px;left:calc(50% - 17px)}.screen-pan[data-pan="up"] svg{transform:rotate(90deg)}
 .screen-pan[data-pan="down"]{bottom:12px;left:calc(50% - 17px)}.screen-pan[data-pan="down"] svg{transform:rotate(-90deg)}
+.screen-scroll{position:absolute;left:14px;bottom:14px;z-index:7;display:grid;grid-template:repeat(3,30px)/repeat(3,30px);
+gap:2px;padding:5px;border:1px solid #ffffff38;border-radius:22px;background:#0b141bd9;box-shadow:0 10px 28px #000b;
+backdrop-filter:blur(8px);opacity:.82;transition:opacity .15s;touch-action:none}
+.screen-scroll:hover,.screen-scroll:focus-within{opacity:1}
+.screen-scroll-key,.screen-scroll-stick{display:grid;place-items:center;padding:0;border:0;border-radius:50%;
+background:transparent;color:#e6f3ee;cursor:pointer;touch-action:none}
+.screen-scroll-key:hover:not(:disabled){background:#ffffff1f}
+.screen-scroll-key:active:not(:disabled){background:#8ef0c83d}
+.screen-scroll-key:focus-visible,.screen-scroll-stick:focus-visible{outline:2px solid #8ef0c8;outline-offset:1px}
+.screen-scroll-key:disabled,.screen-scroll-stick:disabled{opacity:.35;cursor:not-allowed}
+.screen-scroll-key svg{width:17px;height:17px}
+.screen-scroll-key[data-scroll="up"]{grid-area:1/2}.screen-scroll-key[data-scroll="up"] svg{transform:rotate(90deg)}
+.screen-scroll-key[data-scroll="left"]{grid-area:2/1}
+.screen-scroll-key[data-scroll="right"]{grid-area:2/3}.screen-scroll-key[data-scroll="right"] svg{transform:rotate(180deg)}
+.screen-scroll-key[data-scroll="down"]{grid-area:3/2}.screen-scroll-key[data-scroll="down"] svg{transform:rotate(-90deg)}
+.screen-scroll-stick{grid-area:2/2;background:#ffffff1a;box-shadow:inset 0 0 0 1px #ffffff3d;cursor:grab}
+.screen-scroll-stick.dragging{cursor:grabbing;background:#8ef0c82e}
+.screen-scroll-stick span{display:block;width:14px;height:14px;border-radius:50%;background:#8ef0c8;pointer-events:none}
 .screen-minimap{position:absolute;right:14px;bottom:14px;z-index:7;padding:4px;border:1px solid #ffffff38;border-radius:9px;
 background:#0b141bd9;box-shadow:0 10px 28px #000b;backdrop-filter:blur(8px);cursor:crosshair;touch-action:none;
 opacity:.88;transition:opacity .15s}
@@ -336,7 +373,7 @@ border-top:1px solid #243640;scrollbar-width:none;padding-bottom:max(7px,env(saf
 background:#203640;color:#dbeeed;font:600 12px var(--sans);cursor:pointer;touch-action:manipulation}
 .screen-key[aria-pressed="true"]{background:#2f6f5a;border-color:#8ef0c8;color:#fff}
 .screen-key:disabled{opacity:.45;cursor:not-allowed}
-@media(prefers-reduced-motion:reduce){.screen-bar,.screen-pan,.screen-zoom-hud,.screen-minimap{transition:none}}
+@media(prefers-reduced-motion:reduce){.screen-bar,.screen-pan,.screen-zoom-hud,.screen-minimap,.screen-scroll{transition:none}}
 @media(max-width:900px){.screen-stats{display:none}.screen-panel{height:72vh}}
 @media(max-width:760px){.screen-panel{height:calc(100svh - 32px);min-height:360px}
 .screen-bar{padding:6px 8px;row-gap:6px}.screen-bar .exec-terminal-title{flex-basis:100%;width:100%}
@@ -347,6 +384,8 @@ background:#203640;color:#dbeeed;font:600 12px var(--sans);cursor:pointer;touch-
 @media(pointer:coarse){.screen-keys{display:none}.screen-toolbar .exec-button,.screen-select,.screen-check{height:34px}
 .screen-pan{width:42px;height:42px}.screen-pan[data-pan="left"],.screen-pan[data-pan="right"]{top:calc(50% - 21px)}
 .screen-pan[data-pan="up"],.screen-pan[data-pan="down"]{left:calc(50% - 21px)}
+.screen-scroll{grid-template:repeat(3,40px)/repeat(3,40px)}.screen-scroll-key svg{width:20px;height:20px}
+.screen-panel:not(:fullscreen):not(.maximized) .screen-scroll{bottom:54px}
 .screen-minimap-hide{opacity:1;pointer-events:auto;width:26px;height:22px;top:-25px}}
 """
 
