@@ -304,6 +304,14 @@ machine, optionally **View only**, and select **Connect**.
   **Keys** and **Send clipboard**, are turned off.
 - **Mouse.** Move, left, right, middle, back, and forward buttons, double-click, drag, and vertical
   and horizontal wheel. The remote cursor is drawn over the picture.
+- **Scroll pad.** The pad in the bottom-left corner scrolls the remote window without aiming at its
+  scrollbars. Each arrow scrolls one step (hold it to keep going, faster the longer you hold), the
+  round stick scrolls in any direction and faster the further you drag it, and the arrow keys on the
+  focused stick scroll a step. The wheel or a trackpad over the pad scrolls too, and never scrolls
+  this page. It sends real wheel input to the window under the remote pointer: the place you last
+  clicked, touched, scrolled, or let your pointer rest on, so crossing the picture to reach the pad
+  does not change the target. **Scroll pad** in the toolbar hides and shows it. It is turned off in
+  **View only**.
 - **Keyboard.** Keys are sent by physical position (`KeyboardEvent.code` to a scan code), so
   shortcuts work whatever keyboard layout either machine uses. Text from input methods and virtual
   keyboards is typed as Unicode, and Caps Lock and Num Lock follow your keyboard. **Full screen**

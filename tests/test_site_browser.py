@@ -942,6 +942,242 @@ def test_phone_pointer_buttons_stay_visible_and_click_without_stealing_focus(sit
     run(scenario())
 
 
+def wheels(events) -> list[tuple[int, int, tuple[int, int]]]:
+    """Wheel input that reached a SyntheticDesktop: (dx, dy, where its pointer was)."""
+    return [(e[1], e[2], e[3]) for e in events if e[0] == "wheel"]
+
+
+async def centre(page, selector: str) -> tuple[float, float]:
+    box = await page.locator(selector).bounding_box()
+    return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+
+STEPS = {"up": (0, -240), "down": (0, 240), "left": (-240, 0), "right": (240, 0)}
+
+
+async def touch_tap(page, selector: str, at: tuple[float, float] | None = None) -> None:
+    """A touch tap as the page sees it, independent of each browser's touch emulation."""
+    x, y = at or await centre(page, selector)
+    finger = {"pointerId": 7, "pointerType": "touch", "clientX": x, "clientY": y}
+    await page.locator(selector).dispatch_event("pointerdown", finger)
+    await page.locator(selector).dispatch_event("pointerup", finger)
+
+
+async def next_wheel(desktop: SyntheticDesktop, count: int) -> tuple[int, int, tuple[int, int]]:
+    """The wheel input after the first ``count``, once it has reached the desktop."""
+    events = await events_until(desktop, lambda events: len(wheels(events)) > count)
+    return wheels(events)[count]
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_scroll_pad_scrolls_the_aimed_remote_window_in_every_direction_and_never_the_page(site, engine):
+    async def scenario():
+        async with workspace(engine, displays=[WIDE]) as w:
+            page, desktop = w.page, w.desktop
+            await connect(page, site)
+            await page.evaluate("document.body.style.paddingBottom = '3000px'")
+            pad = page.locator("#screen-scroll")
+            await async_api.expect(pad).to_be_visible()
+            assert await pad.get_attribute("role") == "group"
+            assert await pad.get_attribute("aria-label") == "Scroll the remote window"
+            for direction in STEPS:
+                assert await page.locator(f"[data-scroll={direction}]").get_attribute("aria-label") == (
+                    f"Scroll {direction}"
+                )
+
+            async def step(direction: str, expected: tuple[int, int], at: tuple[int, int]) -> None:
+                count = len(wheels(desktop.events))
+                await page.click(f"[data-scroll={direction}]")
+                await next_wheel(desktop, count)
+                await settled(desktop)
+                new = wheels(desktop.events)[count:]
+                assert [(dx, dy) for dx, dy, _ in new] == [expected] and near(new[0][2], at, 3)
+
+            # Click a window to focus it, then cross the screen to the pad: the wheel still goes there.
+            x, y = await canvas_point(page, WIDE, 1200, 300)
+            await page.mouse.click(x, y)
+            await events_until(desktop, lambda events: presses(events))
+            await page.mouse.move(*await canvas_point(page, WIDE, 200, 800))
+            cx, cy = await centre(page, "[data-scroll=down]")
+            await page.mouse.move(cx, cy, steps=8)
+            await page.mouse.down()
+            await page.mouse.up()
+            events = await events_until(desktop, lambda events: wheels(events))
+            assert wheels(events)[-1][:2] == STEPS["down"] and near(wheels(events)[-1][2], (1200, 300), 3)
+            for direction in ("up", "left", "right"):
+                await step(direction, STEPS[direction], (1200, 300))
+            # Keyboard focus stays on the remote screen, so typing still goes to it.
+            assert await page.evaluate("document.activeElement.id") == "screen-keyboard"
+            await page.keyboard.type("a")
+            await events_until(desktop, lambda events: ("key", "KeyA", False) in events)
+
+            # Letting the pointer rest on a window aims there, and later moves across the screen do not.
+            await page.mouse.move(*await canvas_point(page, WIDE, 400, 600))
+            await page.wait_for_timeout(500)
+            await page.mouse.move(*await canvas_point(page, WIDE, 1500, 850))
+            await step("down", STEPS["down"], (400, 600))
+
+            # Holding a direction keeps scrolling that way, and letting go stops it.
+            count = len(wheels(desktop.events))
+            cx, cy = await centre(page, "[data-scroll=right]")
+            await page.mouse.move(cx, cy)
+            await page.mouse.down()
+            await page.wait_for_timeout(1100)
+            await page.mouse.up()
+            await settled(desktop)
+            held = wheels(desktop.events)[count:]
+            assert len(held) >= 5 and held[0][:2] == STEPS["right"]
+            assert all(dy == 0 and dx > 0 and near(at, (400, 600), 3) for dx, dy, at in held)
+            await page.wait_for_timeout(300)
+            assert len(wheels(desktop.events)) == count + len(held)
+
+            # The stick scrolls in any direction, faster the further it is dragged.
+            cx, cy = await centre(page, "#screen-scroll-stick")
+            await page.mouse.move(cx, cy)
+            await page.mouse.down()
+            for offset, sign in (
+                ((30, 0), (1, 0)),
+                ((0, -30), (0, -1)),
+                ((0, 30), (0, 1)),
+                ((-30, 0), (-1, 0)),
+                ((26, 26), (1, 1)),
+            ):
+                count = len(wheels(desktop.events))
+                await page.mouse.move(cx + offset[0], cy + offset[1], steps=4)
+                await page.wait_for_timeout(450)
+                await page.mouse.move(cx, cy)
+                await page.wait_for_timeout(100)
+                await settled(desktop)
+                moved = wheels(desktop.events)[count:]
+                assert moved, offset
+                for axis, direction in enumerate(sign):
+                    values = [event[axis] for event in moved]
+                    assert (
+                        all(v * direction > 0 for v in values) if direction else all(v == 0 for v in values)
+                    )
+            await page.mouse.move(cx + 3, cy + 3, steps=2)
+            count = len(wheels(desktop.events))
+            await page.wait_for_timeout(300)
+            assert len(wheels(desktop.events)) == count
+            await page.mouse.up()
+            await settled(desktop)
+            count = len(wheels(desktop.events))
+            await page.wait_for_timeout(300)
+            assert len(wheels(desktop.events)) == count
+
+            # A wheel or trackpad over the pad, or over the screen, scrolls the remote window, not the page.
+            x, y = await canvas_point(page, WIDE, 900, 500)
+            await page.mouse.click(x, y)
+            await events_until(desktop, lambda events: len(presses(events)) >= 2)
+            top = await page.evaluate("scrollY")
+            cx, cy = await centre(page, "[data-scroll=up]")
+            await page.mouse.move(cx, cy)
+            for delta, expected in (
+                ((0, 120), (0, 144)),
+                ((120, 0), (144, 0)),
+                ((0, -120), (0, -144)),
+                ((-120, 0), (-144, 0)),
+            ):
+                count = len(wheels(desktop.events))
+                await page.mouse.wheel(*delta)
+                dx, dy, at = await next_wheel(desktop, count)
+                assert (dx, dy) == expected and near(at, (900, 500), 3)
+            await page.mouse.move(x, y)
+            count = len(wheels(desktop.events))
+            await page.mouse.wheel(-120, 0)
+            assert (await next_wheel(desktop, count))[:2] == (-144, 0)
+            assert await page.evaluate("scrollY") == top
+
+            # Enter, Space and the arrow keys reach the same control without a mouse.
+            for key, direction in (("Enter", "up"), ("Space", "left")):
+                count = len(wheels(desktop.events))
+                await page.focus(f"[data-scroll={direction}]")
+                await page.keyboard.press(key)
+                assert (await next_wheel(desktop, count))[:2] == STEPS[direction]
+            await page.focus("#screen-scroll-stick")
+            for key, direction in (("ArrowRight", "right"), ("ArrowDown", "down")):
+                count = len(wheels(desktop.events))
+                await page.keyboard.press(key)
+                assert (await next_wheel(desktop, count))[:2] == STEPS[direction]
+
+            # View only never reaches the remote machine, and the pad hides on request.
+            await page.check("#screen-view-only")
+            await received(w.relay.channels[-1], {"type": "settings", "view_only": True})
+            for selector in ("[data-scroll=up]", "[data-scroll=down]", "#screen-scroll-stick"):
+                await async_api.expect(page.locator(selector)).to_be_disabled()
+            count = len(wheels(desktop.events))
+            cx, cy = await centre(page, "[data-scroll=down]")
+            await page.mouse.move(cx, cy)
+            await page.mouse.wheel(0, 120)
+            await page.mouse.down()
+            await page.wait_for_timeout(500)
+            await page.mouse.up()
+            assert len(wheels(desktop.events)) == count and await page.evaluate("scrollY") == top
+            await page.uncheck("#screen-view-only")
+            await async_api.expect(page.locator("[data-scroll=down]")).to_be_enabled()
+            await page.click("#screen-scroll-toggle")
+            await async_api.expect(pad).to_be_hidden()
+            await async_api.expect(page.locator("#screen-scroll-toggle")).to_have_attribute(
+                "aria-pressed", "false"
+            )
+            await page.click("#screen-scroll-toggle")
+            await async_api.expect(pad).to_be_visible()
+            await page.click("#screen-disconnect")
+            await async_api.expect(pad).to_be_hidden()
+            assert not w.errors
+
+    run(scenario())
+
+
+@pytest.mark.parametrize(("engine", "device"), [("chromium", "Pixel 7"), ("webkit", "iPhone 15")])
+def test_phone_scroll_pad_taps_scroll_the_pointer_window_with_touch_sized_buttons(site, engine, device):
+    async def scenario():
+        async with workspace(engine, device=device, displays=[WIDE]) as w:
+            page, desktop = w.page, w.desktop
+            await connect(page, site, via="enter")
+            await async_api.expect(page.locator("#screen-scroll")).to_be_visible()
+            size = await page.evaluate("({width: innerWidth, height: innerHeight})")
+            for selector in (
+                "[data-scroll=up]",
+                "[data-scroll=down]",
+                "[data-scroll=left]",
+                "[data-scroll=right]",
+            ):
+                box = await page.locator(selector).bounding_box()
+                assert box["width"] >= 38 and box["height"] >= 38
+                assert 0 <= box["x"] and box["x"] + box["width"] <= size["width"]
+                assert 0 <= box["y"] and box["y"] + box["height"] <= size["height"]
+
+            # Before anything is touched, the pad scrolls the window under the remote pointer.
+            target = desktop.position
+            for direction, expected in STEPS.items():
+                count = len(wheels(desktop.events))
+                await touch_tap(page, f"[data-scroll={direction}]")
+                await next_wheel(desktop, count)
+                await settled(desktop)
+                new = wheels(desktop.events)[count:]
+                assert [(dx, dy) for dx, dy, _ in new] == [expected] and near(new[0][2], target, 3)
+
+            # Direct touch aims at the window that was tapped.
+            await page.tap("#screen-touch-mode")
+            await async_api.expect(page.locator("#screen-touch-mode")).to_have_text("Direct touch")
+            x, y = await canvas_point(page, WIDE, 1300, 200)
+            await touch_tap(page, "#screen-canvas", (x, y))
+            await events_until(desktop, lambda events: presses(events))
+            count = len(wheels(desktop.events))
+            await touch_tap(page, "[data-scroll=down]")
+            events = await events_until(desktop, lambda events: len(wheels(events)) > count)
+            assert wheels(events)[count][:2] == STEPS["down"] and near(
+                wheels(events)[count][2], (1300, 200), 3
+            )
+
+            await page.locator("#screen-view-only").evaluate("e => e.click()")
+            await async_api.expect(page.locator("[data-scroll=down]")).to_be_disabled()
+            assert not w.errors
+
+    run(scenario())
+
+
 @pytest.mark.parametrize(("engine", "device"), [("chromium", "Pixel 7"), ("webkit", "iPhone 15")])
 def test_phone_hold_survives_finger_drift_and_native_menu_before_pointer_cancel(site, engine, device):
     async def scenario():
